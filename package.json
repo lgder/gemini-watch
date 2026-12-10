@@ -1,0 +1,16 @@
+{
+  "name": "gemini-watch",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Modular Gemini Web userscript and local Node relay",
+  "scripts": {
+    "build": "node scripts/build-userscript.mjs",
+    "start": "node src/relay/index.mjs",
+    "test": "node --test test/*.test.mjs",
+    "lint": "node scripts/lint.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

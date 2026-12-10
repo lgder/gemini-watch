@@ -1,0 +1,428 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  PACK_DEFAULT_SCAN_ROOTS,
+  errorCode,
+  expandHomePath,
+  realpathOrResolved,
+  resolveDirInsideRoots,
+  shortenHomePath,
+} from "./config.mjs";
+import { writeJsonAtomic } from "./storage.mjs";
+
+export const RECENT_PACKS_MAX = 40;
+export const RECENT_REPOS_DISPLAY_MAX = 10;
+
+export const DEFAULT_PACK_PRESETS = [
+  { group: "repo", name: "spine", path: "~/repo/spine" },
+  { group: "repo", name: "envproxy", path: "~/repo/envproxy" },
+  { group: "repo", name: "nfs-msg-notify-e2e", path: "~/repo/nfs-msg-notify-e2e" },
+  { group: "repo", name: "ai-coding", path: "~/repo/ai-coding" },
+  { group: "repo", name: "gemini-watch", path: "~/repo/gemini-watch" },
+  { group: "repo", name: "Waifuland", path: "~/repo/Waifuland" },
+  { group: "drive", name: "fs-extra", path: "~/kworkspace/src/wps.cn/drive/fs-extra" },
+  { group: "drive", name: "lib", path: "~/kworkspace/src/wps.cn/drive/lib" },
+  { group: "drive", name: "roaming", path: "~/kworkspace/src/wps.cn/drive/roaming" },
+  { group: "drive", name: "nfs-msg-notify", path: "~/kworkspace/src/wps.cn/drive/nfs-msg-notify" },
+  { group: "drive", name: "core", path: "~/kworkspace/src/wps.cn/drive/core" },
+  { group: "drive", name: "i18n", path: "~/kworkspace/src/wps.cn/drive/i18n" },
+  { group: "other", name: "img-gen", path: "~/Pictures/img-gen" },
+  { group: "other", name: "yadm (repo.git)", path: "~/.local/share/yadm/repo.git" },
+];
+
+export function deriveArchiveStem(repoPath) {
+  const normalized = path.resolve(repoPath);
+  const base = path.basename(normalized);
+  let stem = base;
+  if (base === "repo.git" || base === ".git") {
+    const parent = path.basename(path.dirname(normalized));
+    if (parent && parent !== path.sep) stem = parent;
+  }
+  stem = stem
+    .replace(/\.git$/i, "")
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return stem || "repo";
+}
+
+function parseIsoTimestampMs(value) {
+  if (typeof value !== "string" || !value.trim()) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+function readRepoPacksConfig(configPath) {
+  try {
+    const raw = fs.readFileSync(configPath, "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function createRepoRegistry({
+  configPath,
+  defaultCwd,
+  allowedRoots,
+  scanRoots = PACK_DEFAULT_SCAN_ROOTS,
+  presets = DEFAULT_PACK_PRESETS,
+  log = () => {},
+} = {}) {
+  const registeredPresets = presets.map((p) => ({
+    group: p.group || "other",
+    name: p.name,
+    path: p.path,
+  }));
+
+  function registerPreset(preset) {
+    if (!preset || typeof preset.path !== "string" || !preset.path.trim()) {
+      throw new TypeError("registerPreset requires { path, name?, group? }");
+    }
+    const expanded = expandHomePath(preset.path, defaultCwd);
+    const resolved = realpathOrResolved(expanded);
+    const exists = registeredPresets.some(
+      (p) => realpathOrResolved(expandHomePath(p.path, defaultCwd)) === resolved,
+    );
+    if (!exists) {
+      registeredPresets.push({
+        group: preset.group || "other",
+        name: preset.name || path.basename(expanded) || deriveArchiveStem(expanded),
+        path: preset.path,
+      });
+    }
+  }
+
+  function loadCustomRepoPaths(overrideConfigPath = configPath) {
+    try {
+      const raw = fs.readFileSync(overrideConfigPath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed?.custom_paths)) return [];
+      const seen = new Set();
+      const out = [];
+      for (const item of parsed.custom_paths) {
+        const rawPath = typeof item === "string" ? item : item?.path;
+        if (typeof rawPath !== "string" || !rawPath.trim()) continue;
+        const expanded = expandHomePath(rawPath, defaultCwd);
+        const key = realpathOrResolved(expanded);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          path: shortenHomePath(expanded),
+          resolved: key,
+          added_at: typeof item?.added_at === "string" ? item.added_at : null,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  function saveCustomRepoPaths(items, overrideConfigPath = configPath) {
+    const existing = readRepoPacksConfig(overrideConfigPath);
+    const payload = {
+      ...existing,
+      custom_paths: items.map((item) => ({
+        path: item.path,
+        added_at: item.added_at ?? new Date().toISOString(),
+      })),
+    };
+    writeJsonAtomic(overrideConfigPath, payload);
+  }
+
+  function normalizeRecentPacks(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const sorted = rawList
+      .map((item, idx) => ({ item, idx, ts: parseIsoTimestampMs(item?.packed_at) }))
+      .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : a.idx - b.idx));
+    const seen = new Set();
+    const out = [];
+    for (const { item } of sorted) {
+      const rawPath = typeof item?.path === "string" ? item.path.trim() : "";
+      if (!rawPath) continue;
+      const expanded = expandHomePath(rawPath, defaultCwd);
+      const resolved = realpathOrResolved(expanded);
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+      out.push({
+        stem:
+          typeof item?.stem === "string" && item.stem.trim()
+            ? item.stem.trim()
+            : deriveArchiveStem(expanded),
+        path: shortenHomePath(expanded),
+        resolved,
+        packed_at: typeof item?.packed_at === "string" ? item.packed_at : null,
+      });
+    }
+    return out;
+  }
+
+  function loadRecentPacks(overrideConfigPath = configPath) {
+    const parsed = readRepoPacksConfig(overrideConfigPath);
+    return normalizeRecentPacks(parsed?.recent_packs);
+  }
+
+  function recordRecentPack(entry, overrideConfigPath = configPath) {
+    try {
+      const existing = readRepoPacksConfig(overrideConfigPath);
+      const prev = normalizeRecentPacks(existing.recent_packs).filter(
+        (item) => item.resolved !== entry.resolved,
+      );
+      const next = [
+        {
+          stem: entry.stem,
+          path: entry.path,
+          packed_at: new Date().toISOString(),
+        },
+        ...prev.map((item) => ({
+          stem: item.stem,
+          path: item.path,
+          packed_at: item.packed_at,
+        })),
+      ].slice(0, RECENT_PACKS_MAX);
+      const payload = {
+        ...existing,
+        custom_paths: Array.isArray(existing.custom_paths) ? existing.custom_paths : [],
+        recent_packs: next,
+      };
+      writeJsonAtomic(overrideConfigPath, payload);
+    } catch (err) {
+      log("recent_pack_save_failed", { error: errorCode(err) });
+    }
+  }
+
+  function inspectRepoCandidate(rawPath, meta = {}) {
+    const expanded = expandHomePath(rawPath, defaultCwd);
+    const resolved = realpathOrResolved(expanded);
+    let exists = false;
+    let isGit = false;
+    let isBareGit = false;
+    try {
+      const st = fs.statSync(resolved);
+      exists = st.isDirectory();
+      if (exists) {
+        isGit = fs.existsSync(path.join(resolved, ".git"));
+        isBareGit =
+          !isGit &&
+          fs.existsSync(path.join(resolved, "HEAD")) &&
+          fs.existsSync(path.join(resolved, "objects"));
+      }
+    } catch {
+      exists = false;
+    }
+    const stem = deriveArchiveStem(expanded);
+    return {
+      name: meta.name || path.basename(expanded) || stem,
+      archive_name: `${stem}.zip`,
+      path: shortenHomePath(expanded),
+      resolved,
+      group: meta.group || "other",
+      preset: meta.preset === true,
+      custom: meta.custom === true,
+      exists,
+      is_git: isGit,
+      is_bare_git: isBareGit,
+    };
+  }
+
+  function resolvePackPath(rawPath, overrides = {}) {
+    if (typeof rawPath !== "string" || !rawPath.trim()) {
+      return { ok: false, status: 400, error: "empty_path" };
+    }
+    return resolveDirInsideRoots(rawPath, {
+      defaultCwd: overrides.defaultCwd ?? defaultCwd,
+      allowedRoots: overrides.allowedRoots ?? allowedRoots,
+    });
+  }
+
+  function addCustomRepoPath(rawPath) {
+    const check = resolvePackPath(rawPath);
+    if (!check.ok) {
+      return {
+        ok: false,
+        status: check.status,
+        error: check.error,
+        path: check.cwd ?? rawPath ?? "",
+        ...(check.allowed_roots ? { allowed_roots: check.allowed_roots } : {}),
+      };
+    }
+    const existing = loadCustomRepoPaths();
+    if (!existing.some((item) => item.resolved === check.cwd)) {
+      existing.push({
+        path: shortenHomePath(check.cwd),
+        resolved: check.cwd,
+        added_at: new Date().toISOString(),
+      });
+      saveCustomRepoPaths(existing);
+    }
+    const item = inspectRepoCandidate(check.cwd, { group: "custom", custom: true });
+    return { ok: true, item, custom_paths: existing.map((c) => c.path) };
+  }
+
+  function removeCustomRepoPath(rawPath) {
+    const trimmed = typeof rawPath === "string" ? rawPath.trim() : "";
+    if (!trimmed) {
+      return { ok: false, status: 400, error: "empty_path" };
+    }
+    const targetResolved = realpathOrResolved(expandHomePath(trimmed, defaultCwd));
+    const existing = loadCustomRepoPaths();
+    const next = existing.filter(
+      (item) => item.resolved !== targetResolved && item.path !== trimmed,
+    );
+    saveCustomRepoPaths(next);
+    return { ok: true, custom_paths: next.map((c) => c.path) };
+  }
+
+  function listAvailableRepos({
+    scanRoots: overrideScanRoots = scanRoots,
+    presets: overridePresets = registeredPresets,
+    configPath: overrideConfigPath = configPath,
+  } = {}) {
+    const byResolved = new Map();
+    const groupOrder = ["repo", "drive", "other", "custom"];
+    const groupLabels = {
+      repo: "~/repo",
+      drive: "~/kworkspace/src/wps.cn/drive",
+      other: "其他位置",
+      custom: "自定义位置",
+    };
+
+    // 1. 先放入预设项目（保持预设顺序）
+    for (const preset of overridePresets) {
+      const info = inspectRepoCandidate(preset.path, {
+        name: preset.name,
+        group: preset.group,
+        preset: true,
+      });
+      if (!byResolved.has(info.resolved)) {
+        byResolved.set(info.resolved, info);
+      }
+    }
+
+    // 2. 扫描默认根目录下一级子目录
+    const expandedRoots = overrideScanRoots.map((root) => ({
+      raw: root,
+      expanded: expandHomePath(root, defaultCwd),
+      group: root.includes("wps.cn/drive")
+        ? "drive"
+        : root === "~/repo" || path.basename(root) === "repo"
+          ? "repo"
+          : "other",
+    }));
+    for (const rootInfo of expandedRoots) {
+      let entries;
+      try {
+        entries = fs.readdirSync(rootInfo.expanded, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const dirNames = entries
+        .filter((ent) => !ent.name.startsWith(".") && (ent.isDirectory() || ent.isSymbolicLink()))
+        .map((ent) => ent.name)
+        .sort((a, b) => a.localeCompare(b));
+      for (const dirName of dirNames) {
+        const full = path.join(rootInfo.expanded, dirName);
+        let isDir = false;
+        try {
+          isDir = fs.statSync(full).isDirectory();
+        } catch {
+          isDir = false;
+        }
+        if (!isDir) continue;
+        const info = inspectRepoCandidate(full, {
+          name: dirName,
+          group: rootInfo.group,
+          preset: false,
+        });
+        if (!byResolved.has(info.resolved)) {
+          byResolved.set(info.resolved, info);
+        }
+      }
+    }
+
+    // 3. 合并本地保存的自定义路径
+    const customSaved = loadCustomRepoPaths(overrideConfigPath);
+    for (const item of customSaved) {
+      const existing = byResolved.get(item.resolved);
+      if (existing) {
+        existing.custom = true;
+      } else {
+        byResolved.set(
+          item.resolved,
+          inspectRepoCandidate(item.path, {
+            group: "custom",
+            preset: false,
+            custom: true,
+          }),
+        );
+      }
+    }
+
+    const allItems = [...byResolved.values()];
+    const recentPacks = loadRecentPacks(overrideConfigPath);
+    const recentItems = [];
+    for (const entry of recentPacks) {
+      if (recentItems.length >= RECENT_REPOS_DISPLAY_MAX) break;
+      const base =
+        byResolved.get(entry.resolved) ??
+        inspectRepoCandidate(entry.path, {
+          group: "recent",
+          preset: false,
+          custom: false,
+        });
+      if (!base.exists) continue;
+      recentItems.push({
+        ...base,
+        group: "recent",
+        recent: true,
+        packed_at: entry.packed_at,
+      });
+    }
+
+    const groups = groupOrder
+      .map((id) => ({
+        id,
+        label: groupLabels[id] ?? id,
+        items: allItems.filter((item) => item.group === id),
+      }))
+      .filter((g) => g.items.length > 0);
+
+    if (recentItems.length > 0) {
+      groups.unshift({
+        id: "recent",
+        label: "最近使用",
+        items: recentItems,
+      });
+    }
+
+    return {
+      scan_roots: overrideScanRoots.map((r) => shortenHomePath(expandHomePath(r, defaultCwd))),
+      groups,
+      items: allItems,
+      recent_items: recentItems,
+      custom_paths: customSaved.map((c) => c.path),
+    };
+  }
+
+  return {
+    registerPreset,
+    getPresets: () => registeredPresets.map((p) => ({ ...p })),
+    inspectRepoCandidate,
+    listAvailableRepos,
+    loadCustomRepoPaths,
+    saveCustomRepoPaths,
+    addCustomRepoPath,
+    removeCustomRepoPath,
+    loadRecentPacks,
+    recordRecentPack,
+    resolvePackPath,
+    deriveArchiveStem,
+    getConfig: () => ({
+      configPath,
+      defaultCwd,
+      allowedRoots: [...allowedRoots],
+      scanRoots: [...scanRoots],
+    }),
+  };
+}

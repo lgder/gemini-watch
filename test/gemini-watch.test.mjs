@@ -1,0 +1,1302 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "..");
+const DIST_USERSCRIPT = path.join(ROOT, "dist", "gemini-watch.user.js");
+const USERSCRIPT_SRC_DIR = path.join(ROOT, "src", "userscript");
+
+const plain = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+
+function walkFiles(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkFiles(full, out);
+    else if (entry.isFile()) out.push(full);
+  }
+  return out;
+}
+
+function createMockEnv(initialPath = "/app/conv123") {
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = tagName.toUpperCase();
+      this.localName = tagName.toLowerCase();
+      this.nodeType = tagName === "#text" ? 3 : 1;
+      this.id = "";
+      this.className = "";
+      this.attributes = new Map();
+      this.children = [];
+      this.childNodes = [];
+      this.parentElement = null;
+      this.parentNode = null;
+      this.listeners = new Map();
+      this.style = {};
+      this.disabled = false;
+      this.isConnected = false;
+      this._textContent = "";
+      this._innerText = "";
+      this._visible = true;
+      this.focused = false;
+      this.value = "";
+      this.checked = false;
+      this.href = "";
+      this.protocol = "https:";
+      this.start = 1;
+      this.rows = [];
+      this.cells = [];
+      this.classList = {
+        contains: (cls) => this.className.split(/\s+/).includes(cls),
+        add: (cls) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          set.add(cls);
+          this.className = [...set].join(" ");
+        },
+        remove: (cls) => {
+          this.className = this.className
+            .split(/\s+/)
+            .filter((c) => c && c !== cls)
+            .join(" ");
+        },
+      };
+    }
+
+    get firstChild() {
+      return this.childNodes[0] ?? null;
+    }
+
+    get firstElementChild() {
+      return this.children[0] ?? null;
+    }
+
+    get nodeValue() {
+      return this.nodeType === 3 ? this._textContent : null;
+    }
+
+    set nodeValue(v) {
+      if (this.nodeType === 3) this._textContent = String(v ?? "");
+    }
+
+    set innerHTML(_val) {
+      throw new TypeError("Failed to set the 'innerHTML' property: TrustedHTML required");
+    }
+
+    get textContent() {
+      if (this.childNodes.length === 0) return this._textContent;
+      return this._textContent + this.childNodes.map((c) => c.textContent).join("");
+    }
+
+    set textContent(v) {
+      this.children = [];
+      this.childNodes = [];
+      this._textContent = String(v ?? "");
+      this._innerText = this._textContent;
+    }
+
+    get innerText() {
+      if (this._innerText) return this._innerText;
+      return this.textContent;
+    }
+
+    set innerText(v) {
+      this._innerText = String(v ?? "");
+      this._textContent = this._innerText;
+    }
+
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "id") this.id = String(v);
+      if (k === "class") this.className = String(v);
+      if (k === "href") {
+        this.href = new URL(String(v), "https://gemini.google.com").href;
+        this.protocol = new URL(this.href).protocol;
+      }
+      if (k === "value") this.value = String(v);
+    }
+
+    getAttribute(k) {
+      if (k === "id") return this.id || null;
+      if (k === "class") return this.className || null;
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+
+    removeAttribute(k) {
+      this.attributes.delete(k);
+      if (k === "id") this.id = "";
+      if (k === "class") this.className = "";
+    }
+
+    appendChild(child) {
+      child.parentNode = this;
+      child.parentElement = this.nodeType === 1 ? this : null;
+      const mark = (node) => {
+        node.isConnected = this.isConnected;
+        node.childNodes?.forEach(mark);
+      };
+      mark(child);
+      this.childNodes.push(child);
+      if (child.nodeType === 1) this.children.push(child);
+      return child;
+    }
+
+    replaceChildren(...nodes) {
+      for (const c of this.childNodes) c.isConnected = false;
+      this.children = [];
+      this.childNodes = [];
+      for (const n of nodes) this.appendChild(n);
+    }
+
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      this.parentNode = null;
+      this.parentElement = null;
+      this.isConnected = false;
+    }
+
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode || cur.parentElement;
+      }
+      return false;
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+
+    dispatchEvent(event) {
+      if (!event.target) event.target = this;
+      event.currentTarget = this;
+      for (const fn of this.listeners.get(event.type) ?? []) {
+        fn(event);
+      }
+      return true;
+    }
+
+    click() {
+      this.clicked = (this.clicked ?? 0) + 1;
+      this.dispatchEvent({
+        type: "click",
+        target: this,
+        stopPropagation() {},
+        preventDefault() {},
+      });
+    }
+
+    focus() {
+      this.focused = true;
+      doc.activeElement = this;
+    }
+
+    getClientRects() {
+      return this._visible ? [{ width: 100, height: 20 }] : [];
+    }
+
+    getBoundingClientRect() {
+      return this._visible ? { width: 100, height: 20 } : { width: 0, height: 0 };
+    }
+
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.nodeType === 1 && cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+
+    matches(selector) {
+      const matchSimple = (el, token) => {
+        if (!el || el.nodeType !== 1) return false;
+        let rest = token.trim();
+        const notClauses = [];
+        rest = rest.replace(/:not\(([^)]+)\)/g, (_, inner) => {
+          notClauses.push(inner.trim());
+          return "";
+        });
+        const attrMatches = [];
+        rest = rest.replace(/\[([^\]]+)\]/g, (_, inner) => {
+          const opMatch = /^([^=*^$~\]]+?)(\*=|\^=|\$=|=)(.*)$/.exec(inner);
+          if (opMatch) {
+            const k = opMatch[1].trim();
+            const op = opMatch[2];
+            const v = opMatch[3].trim().replace(/^["']|["']$/g, "");
+            attrMatches.push([k, op, v]);
+          } else {
+            attrMatches.push([inner.trim(), null, null]);
+          }
+          return "";
+        });
+        const idParts = rest.split("#");
+        let tagAndCls = idParts[0];
+        let reqId = null;
+        if (idParts.length > 1) {
+          const [idVal, ...clsAfter] = idParts[1].split(".");
+          reqId = idVal;
+          tagAndCls = [tagAndCls, ...clsAfter].filter(Boolean).join(".");
+        }
+        const [reqTag, ...reqCls] = tagAndCls.split(".");
+        if (reqTag && el.localName !== reqTag.toLowerCase()) return false;
+        if (reqId && el.id !== reqId) return false;
+        for (const cls of reqCls) {
+          if (cls && !el.className.split(/\s+/).includes(cls)) return false;
+        }
+        for (const [k, op, v] of attrMatches) {
+          const actual = k === "disabled" ? (el.disabled ? "" : el.getAttribute(k)) : el.getAttribute(k);
+          if (op === null) {
+            if (actual === null) return false;
+          } else if (op === "=") {
+            if (actual !== v) return false;
+          } else if (op === "*=") {
+            if (actual === null || !actual.includes(v)) return false;
+          } else if (op === "^=") {
+            if (actual === null || !actual.startsWith(v)) return false;
+          } else if (op === "$=") {
+            if (actual === null || !actual.endsWith(v)) return false;
+          }
+        }
+        for (const notExpr of notClauses) {
+          if (matchSimple(el, notExpr)) return false;
+        }
+        return true;
+      };
+      return selector.split(",").some((part) => {
+        const chain = part.trim().match(/(?:[^\s\[]+|\[[^\]]*\])+/g) ?? [];
+        if (chain.length === 0 || !matchSimple(this, chain[chain.length - 1])) return false;
+        let cur = this.parentElement;
+        for (let i = chain.length - 2; i >= 0; i -= 1) {
+          while (cur && !matchSimple(cur, chain[i])) cur = cur.parentElement;
+          if (!cur) return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      });
+    }
+
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children) {
+          if (c.matches(selector)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  const head = new MockElement("head");
+  const body = new MockElement("body");
+  const html = new MockElement("html");
+  html.isConnected = true;
+  html.appendChild(head);
+  html.appendChild(body);
+
+  const sessionMap = new Map();
+  const localMap = new Map();
+  const selectionRanges = [];
+  const selectionObj = {
+    get rangeCount() {
+      return selectionRanges.length;
+    },
+    getRangeAt(i) {
+      return selectionRanges[i] || null;
+    },
+    removeAllRanges() {
+      selectionRanges.length = 0;
+    },
+    addRange(r) {
+      selectionRanges.push(r);
+    },
+  };
+  const clipboardWrites = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const mutationObservers = [];
+
+  class MockMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.active = false;
+      mutationObservers.push(this);
+    }
+    observe() {
+      this.active = true;
+    }
+    disconnect() {
+      this.active = false;
+    }
+  }
+
+  const doc = {
+    visibilityState: "visible",
+    hasFocus: () => true,
+    hidden: false,
+    title: "Google Gemini",
+    activeElement: null,
+    documentElement: html,
+    head,
+    body,
+    createRange: () => ({
+      startContainer: null,
+      startOffset: 0,
+      collapsed: false,
+      collapsedToStart: null,
+      selectedNode: null,
+      selectNodeContents(node) {
+        this.selectedNode = node;
+        this.startContainer = node;
+        this.startOffset = 0;
+      },
+      setStart(node, offset) {
+        this.startContainer = node;
+        this.startOffset = offset;
+      },
+      setEnd(node, offset) {
+        this.endContainer = node;
+        this.endOffset = offset;
+      },
+      collapse(toStart) {
+        this.collapsed = true;
+        this.collapsedToStart = Boolean(toStart);
+      },
+      cloneRange() {
+        return { ...this };
+      },
+    }),
+    createElement: (tag) => new MockElement(tag),
+    createElementNS: (_ns, tag) => new MockElement(tag),
+    createTextNode: (text) => {
+      const node = new MockElement("#text");
+      node._textContent = String(text);
+      return node;
+    },
+    getElementById: (id) => {
+      const find = (node) => {
+        if (node.id === id) return node;
+        for (const c of node.children) {
+          const hit = find(c);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      return find(html);
+    },
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatchEvent: (event) => {
+      for (const fn of docListeners.get(event.type) ?? []) {
+        fn(event);
+      }
+      return !event.defaultPrevented;
+    },
+    querySelector: (sel) => html.querySelector(sel),
+    querySelectorAll: (sel) => html.querySelectorAll(sel),
+  };
+
+  const locationObj = {
+    href: `https://gemini.google.com${initialPath}`,
+    pathname: initialPath,
+    origin: "https://gemini.google.com",
+    assign(nextUrl) {
+      const parsed = new URL(nextUrl, "https://gemini.google.com");
+      locationObj.href = parsed.href;
+      locationObj.pathname = parsed.pathname;
+    },
+  };
+
+  const requests = [];
+  const responders = {
+    "GET /api/token": () => ({ status: 200, json: { ok: true, token: "test-token-123" } }),
+    "GET /health": () => ({
+      status: 200,
+      json: {
+        ok: true,
+        exec: {
+          enabled: true,
+          cwd: "/home/dev",
+          allowed_roots: ["/home/dev"],
+          timeout_ms: 30000,
+          max_timeout_ms: 120000,
+          max_output_bytes: 65536,
+          max_command_bytes: 8192,
+          os: "Linux 6.12 (x64)",
+        },
+      },
+    }),
+    "POST /api/hello": () => ({ status: 200, json: { ok: true } }),
+    "POST /api/replies": (body) => ({
+      status: 200,
+      json: { ok: true, ack: "stored", chars: String(body?.markdown ?? "").length },
+    }),
+    "POST /api/diag": () => ({ status: 200, json: { ok: true } }),
+    "POST /api/exec": () => ({
+      status: 200,
+      json: {
+        ok: true,
+        exit_code: 0,
+        duration_ms: 15,
+        cwd: "/home/dev",
+        stdout: "hello from bash\n",
+        stderr: "",
+      },
+    }),
+    "GET /api/handoff": () => ({
+      status: 200,
+      json: {
+        ok: true,
+        conversation_id: "conv123",
+        title: "测试会话",
+        exec_total: 2,
+        exec_included: 2,
+        reply_total: 1,
+        reply_included: 1,
+        truncated: false,
+        prompt: "[会话交接摘要]\n原会话 ID：conv123\n\n请继续。",
+      },
+    }),
+    "GET /api/repos": () => ({
+      status: 200,
+      json: {
+        ok: true,
+        groups: [
+          {
+            id: "repo",
+            label: "~/repo",
+            items: [
+              {
+                name: "alpha",
+                path: "~/repo/alpha",
+                exists: true,
+                preset: true,
+                custom: false,
+                is_git: true,
+                is_bare_git: false,
+              },
+              {
+                name: "beta",
+                path: "~/repo/beta",
+                exists: true,
+                preset: false,
+                custom: true,
+                is_git: true,
+                is_bare_git: false,
+              },
+            ],
+          },
+        ],
+        items: [],
+      },
+    }),
+    "POST /api/repos/custom": (body) => ({
+      status: 200,
+      json: {
+        ok: true,
+        item: { name: body.path.split("/").pop(), path: body.path, exists: true, custom: true },
+      },
+    }),
+    "DELETE /api/repos/custom": () => ({ status: 200, json: { ok: true } }),
+    "POST /api/repos/pack": (body) => {
+      const stem =
+        String(body.path || "repo")
+          .split("/")
+          .filter(Boolean)
+          .pop() || "repo";
+      const bytes = new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]).buffer;
+      return {
+        status: 200,
+        binary: bytes,
+        headers: `content-type: application/zip\r\nx-pack-filename: ${stem}.zip\r\nx-pack-stem: ${stem}\r\nx-pack-files: 4\r\nx-pack-zip-bytes: ${bytes.byteLength}\r\nx-pack-skipped-large: 0`,
+      };
+    },
+    "GET /api/patches/downloads": () => ({
+      status: 200,
+      json: {
+        ok: true,
+        scan_dirs: ["~/Downloads"],
+        patches: [],
+        repos: [
+          { name: "alpha", stem: "alpha", path: "~/repo/alpha", has_make_all: true },
+          { name: "beta", stem: "beta", path: "~/repo/beta", has_make_all: false },
+        ],
+      },
+    }),
+    "POST /api/patches/inspect": (body) => ({
+      status: 200,
+      json: {
+        ok: true,
+        results: (body.patches || []).map((p) => ({
+          filename: p.filename,
+          file_path: p.file_path ?? null,
+          match_status: "matched",
+          match_reason: p.repo_path ? "manual" : "filename_exact",
+          repo: {
+            name: (p.repo_path || "~/repo/alpha").split("/").pop(),
+            path: p.repo_path || "~/repo/alpha",
+            has_make_all: (p.repo_path || "~/repo/alpha").endsWith("alpha"),
+          },
+          strip_level: 1,
+          summary: { files: ["src/app.mjs"], additions: 3, deletions: 1, hunks: 1 },
+          check: { ok: true, status: "clean", can_apply: true, dirty_touched_files: [], detail: "" },
+        })),
+        repos: [
+          { name: "alpha", stem: "alpha", path: "~/repo/alpha", has_make_all: true },
+          { name: "beta", stem: "beta", path: "~/repo/beta", has_make_all: false },
+        ],
+      },
+    }),
+    "POST /api/patches/apply": (body) => ({
+      status: 200,
+      json: {
+        ok: true,
+        applied_count: (body.patches || []).length,
+        blocked_count: 0,
+        results: (body.patches || []).map((p) => ({
+          filename: p.filename,
+          repo: { name: "alpha", path: p.repo_path || "~/repo/alpha", has_make_all: true },
+          applied: true,
+          blocked: false,
+          error: null,
+          detail: "",
+          check: { ok: true, status: "clean", can_apply: true, detail: "" },
+        })),
+      },
+    }),
+    "POST /api/patches/delete": (body) => ({
+      status: 200,
+      json: {
+        ok: true,
+        deleted_count: (body.file_paths || []).length,
+        results: (body.file_paths || []).map((fp) => ({
+          ok: true,
+          deleted: true,
+          already_missing: false,
+          file_path: fp,
+        })),
+      },
+    }),
+    "POST /api/patches/make-all": (body) => ({
+      status: 200,
+      json: {
+        ok: true,
+        passed: true,
+        repo_path: body.repo_path,
+        exit_code: 0,
+        duration_ms: 350,
+        stdout: "all tests passed",
+        stderr: "",
+      },
+    }),
+    "POST /api/patches/open-terminal": (body) => ({
+      status: 200,
+      json: { ok: true, terminal: "kitty", repo_path: body.repo_path },
+    }),
+  };
+
+  class MockFile {
+    constructor(parts, name, options = {}) {
+      this.parts = parts;
+      this.name = String(name);
+      this.type = options.type ?? "";
+      this._content = parts.map((p) => (typeof p === "string" ? p : "")).join("");
+      this.size = parts.reduce(
+        (sum, p) => sum + (p?.byteLength ?? Buffer.byteLength(String(p ?? ""), "utf8")),
+        0,
+      );
+    }
+    async text() {
+      return this._content;
+    }
+  }
+
+  class MockDataTransfer {
+    constructor() {
+      this.map = new Map();
+      this.files = [];
+      this.items = {
+        add: (file) => {
+          this.files.push(file);
+        },
+      };
+    }
+    setData(type, val) {
+      this.map.set(type, val);
+    }
+    getData(type) {
+      return this.map.get(type) ?? "";
+    }
+  }
+
+  class MockClipboardEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.clipboardData = init.clipboardData ?? null;
+      this.bubbles = Boolean(init.bubbles);
+      this.cancelable = Boolean(init.cancelable);
+    }
+  }
+
+  class MockEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.bubbles = Boolean(init.bubbles);
+      this.cancelable = Boolean(init.cancelable);
+      this.defaultPrevented = false;
+    }
+    preventDefault() {
+      this.defaultPrevented = true;
+    }
+    stopPropagation() {}
+  }
+
+  let nowMs = 1000;
+  let capturedHooks = null;
+
+  const win = {
+    getSelection: () => selectionObj,
+    matchMedia: () => ({ matches: false }),
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent: (event) => {
+      for (const fn of winListeners.get(event.type) ?? []) {
+        fn(event);
+      }
+    },
+  };
+
+  const sandbox = {
+    window: win,
+    document: doc,
+    location: locationObj,
+    navigator: {
+      clipboard: {
+        writeText: async (text) => {
+          clipboardWrites.push(text);
+        },
+      },
+    },
+    Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
+    MutationObserver: MockMutationObserver,
+    File: MockFile,
+    DataTransfer: MockDataTransfer,
+    ClipboardEvent: MockClipboardEvent,
+    Event: MockEvent,
+    URL,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    console: { info() {}, log() {}, warn() {}, error() {} },
+    performance: { now: () => nowMs },
+    getComputedStyle: () => ({ backgroundColor: "rgb(255, 255, 255)" }),
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    localStorage: {
+      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
+      setItem: (k, v) => localMap.set(k, String(v)),
+      removeItem: (k) => localMap.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+      setItem: (k, v) => sessionMap.set(k, String(v)),
+      removeItem: (k) => sessionMap.delete(k),
+    },
+    GM_addStyle: (css) => {
+      const style = new MockElement("style");
+      style.id = "gemini-watch-hud-style";
+      style.textContent = css;
+      head.appendChild(style);
+    },
+    GM_xmlhttpRequest: (opts) => {
+      const parsedUrl = new URL(opts.url);
+      const key = `${opts.method.toUpperCase()} ${parsedUrl.pathname}`;
+      const body = opts.data ? JSON.parse(opts.data) : null;
+      requests.push({
+        method: opts.method.toUpperCase(),
+        path: parsedUrl.pathname,
+        search: parsedUrl.search,
+        headers: opts.headers || {},
+        body,
+      });
+      const handler = responders[key];
+      if (!handler) {
+        opts.onload({ status: 404, responseText: JSON.stringify({ ok: false, error: "not_found" }) });
+        return;
+      }
+      const res = handler(body, parsedUrl, opts);
+      if (opts.responseType === "arraybuffer" && res.binary) {
+        opts.onload({
+          status: res.status ?? 200,
+          response: res.binary,
+          responseHeaders: res.headers || "content-type: application/zip",
+        });
+      } else {
+        opts.onload({
+          status: res.status ?? 200,
+          responseText: JSON.stringify(res.json ?? { ok: true }),
+          responseHeaders: res.headers || "content-type: application/json",
+        });
+      }
+    },
+    __GEMINI_WATCH_TEST__: (hooks) => {
+      capturedHooks = hooks;
+    },
+  };
+  sandbox.globalThis = sandbox;
+
+  const code = fs.readFileSync(DIST_USERSCRIPT, "utf8");
+  vm.runInNewContext(code, sandbox, { filename: DIST_USERSCRIPT });
+
+  function addComposer({ withSendButton = true, withFileInput = false } = {}) {
+    const area = new MockElement("input-area-v2");
+    const rich = new MockElement("rich-textarea");
+    const editor = new MockElement("div");
+    editor.className = "ql-editor";
+    editor.setAttribute("role", "textbox");
+    editor.addEventListener("paste", (ev) => {
+      const files = ev.clipboardData?.files;
+      if (files && files.length > 0) {
+        for (const f of files) {
+          const preview = new MockElement("uploader-file-preview");
+          preview.textContent = f.name;
+          area.appendChild(preview);
+        }
+        return;
+      }
+      const text = ev.clipboardData?.getData("text/plain") ?? "";
+      if (text) {
+        const cur = editor.innerText || "";
+        editor.innerText = cur ? `${cur}${text}` : text;
+      }
+    });
+    rich.appendChild(editor);
+    area.appendChild(rich);
+
+    let sendBtn = null;
+    if (withSendButton) {
+      sendBtn = new MockElement("button");
+      sendBtn.className = "send-button";
+      sendBtn.setAttribute("aria-label", "发送");
+      area.appendChild(sendBtn);
+    }
+
+    let fileInput = null;
+    if (withFileInput) {
+      fileInput = new MockElement("input");
+      fileInput.setAttribute("type", "file");
+      fileInput.multiple = true;
+      fileInput.addEventListener("change", () => {
+        for (const f of fileInput.files || []) {
+          const preview = new MockElement("uploader-file-preview");
+          preview.textContent = f.name;
+          area.appendChild(preview);
+        }
+      });
+      area.appendChild(fileInput);
+    }
+
+    body.appendChild(area);
+    return { area, editor, sendBtn, fileInput };
+  }
+
+  return {
+    hooks: capturedHooks,
+    MockElement,
+    doc,
+    win,
+    body,
+    head,
+    locationObj,
+    requests,
+    responders,
+    clipboardWrites,
+    localMap,
+    sessionMap,
+    mutationObservers,
+    addComposer,
+    advanceNow(ms) {
+      nowMs += ms;
+    },
+    triggerStorage(key, newValue) {
+      if (newValue === null) localMap.delete(key);
+      else localMap.set(key, String(newValue));
+      win.dispatchEvent({ type: "storage", key, newValue });
+    },
+  };
+}
+
+test("构建产物头部元信息正确且源码与产物无历史耦合残留", () => {
+  const distCode = fs.readFileSync(DIST_USERSCRIPT, "utf8");
+  assert.match(distCode, /^\/\/ ==UserScript==/m);
+  assert.match(distCode, /@name\s+Gemini Watch/);
+  assert.match(distCode, /@namespace\s+local\.gemini-watch/);
+  assert.match(distCode, /@version\s+1\.0\.0/);
+  assert.match(distCode, /@match\s+https:\/\/gemini\.google\.com\/\*/);
+  assert.match(distCode, /@grant\s+GM_xmlhttpRequest/);
+  assert.match(distCode, /@connect\s+127\.0\.0\.1/);
+  assert.match(distCode, /@run-at\s+document-idle/);
+
+  const forbidden = ["koe", "bridge"].join("");
+  const forbiddenRe = new RegExp(forbidden, "i");
+  const coreModuleNames = new Set([
+    "auto-approve",
+    "exec",
+    "handoff",
+    "patch-apply",
+    "repo-pack",
+    "thinking-level",
+  ]);
+  const modulesDir = path.join(USERSCRIPT_SRC_DIR, "modules");
+  const extraModules = fs
+    .readdirSync(modulesDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && !coreModuleNames.has(d.name))
+    .map((d) => d.name);
+
+  for (const file of walkFiles(path.join(USERSCRIPT_SRC_DIR, "core"))) {
+    const content = fs.readFileSync(file, "utf8");
+    assert.equal(forbiddenRe.test(content), false, `${file} must not contain forbidden coupling`);
+  }
+  for (const modName of coreModuleNames) {
+    for (const file of walkFiles(path.join(modulesDir, modName))) {
+      const content = fs.readFileSync(file, "utf8");
+      assert.equal(forbiddenRe.test(content), false, `${file} must not contain forbidden coupling`);
+    }
+  }
+  if (extraModules.length === 0) {
+    assert.equal(forbiddenRe.test(distCode), false, "dist bundle must not contain forbidden coupling");
+  }
+
+  const env = createMockEnv("/app/conv123");
+  env.hooks.renderHud();
+  const switches = env.doc.querySelectorAll('button[role="switch"]');
+  assert.ok(switches.some((s) => /自动允许/.test(s.textContent)));
+  if (extraModules.length === 0) {
+    assert.equal(switches.length, 1);
+  }
+
+  // 折叠态动态拼接已注册开关状态
+  env.hooks.toggleDockCollapsed();
+  const collapsedBtn = env.doc.querySelector(".gw-dock-btn");
+  const title = collapsedBtn.getAttribute("title");
+  assert.match(title, /自动允许：开/);
+  if (extraModules.length === 0) {
+    assert.equal(title, "展开 Gemini-Watch 工具栏（自动允许：开）");
+  }
+});
+
+test("Core 回复完成检测、beforeReplySend 修改 meta、POST /api/replies 与 onReplyComplete", async () => {
+  const env = createMockEnv("/app/conv999");
+  const { MockElement, body, hooks, requests } = env;
+
+  const hookOrder = [];
+  hooks.onBeforeReplySend(async (payload) => {
+    hookOrder.push("before");
+    payload.meta.customFlag = true;
+  });
+  hooks.onReplyComplete((payload) => {
+    hookOrder.push(`complete:${payload.turnId}`);
+  });
+
+  // 构造 Gemini 回复 DOM
+  const chatWin = new MockElement("chat-window");
+  const modelResp = new MockElement("model-response");
+  const respContent = new MockElement("model-response-content");
+  const msgContent = new MockElement("message-content");
+  const panel = new MockElement("div");
+  panel.className = "markdown-main-panel";
+  panel.setAttribute("id", "model-response-message-contentturn-42");
+  panel.setAttribute("aria-busy", "true");
+  const p = new MockElement("p");
+  p.appendChild(env.doc.createTextNode("第一段内容"));
+  panel.appendChild(p);
+  msgContent.appendChild(panel);
+  respContent.appendChild(msgContent);
+  modelResp.appendChild(respContent);
+  chatWin.appendChild(modelResp);
+  body.appendChild(chatWin);
+
+  const stopBtn = new MockElement("button");
+  stopBtn.setAttribute("aria-label", "Stop response");
+  body.appendChild(stopBtn);
+
+  // 第 1 次扫描：观察到生成中
+  hooks.scan();
+  assert.equal(requests.filter((r) => r.path === "/api/replies").length, 0);
+
+  // 停止生成，挂上复制按钮，回落 aria-busy
+  stopBtn.remove();
+  panel.setAttribute("aria-busy", "false");
+  const actions = new MockElement("message-actions");
+  const copyWrap = new MockElement("copy-button");
+  const copyBtn = new MockElement("button");
+  copyWrap.appendChild(copyBtn);
+  actions.appendChild(copyWrap);
+  modelResp.appendChild(actions);
+
+  // 第 2 次扫描：进入 settle
+  hooks.scan();
+  assert.equal(requests.filter((r) => r.path === "/api/replies").length, 0);
+
+  // 推进 900ms 超过 SETTLE_MS
+  env.advanceNow(900);
+  hooks.scan();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const replyReqs = requests.filter((r) => r.path === "/api/replies");
+  assert.equal(replyReqs.length, 1);
+  assert.equal(replyReqs[0].headers["X-Gemini-Watch-Token"], "test-token-123");
+  assert.equal(replyReqs[0].body.conversationId, "conv999");
+  assert.equal(replyReqs[0].body.turnId, "turn-42");
+  assert.equal(replyReqs[0].body.markdown, "第一段内容");
+  assert.equal(replyReqs[0].body.meta.customFlag, true);
+  assert.deepEqual(hookOrder, ["before", "complete:turn-42"]);
+});
+
+test("exec 模块：# run 解析、危险命令拦截、执行回填、超长附件与协议注入", async () => {
+  const env = createMockEnv("/app/conv123");
+  const { hooks, requests } = env;
+  const { editor, sendBtn } = env.addComposer({ withSendButton: true });
+
+  // 1. 解析测试
+  assert.deepEqual(plain(hooks.parseRunHeader("# run cwd=~/repo timeout=45")), {
+    cwd: "~/repo",
+    timeoutMs: 45000,
+  });
+  const parsed = hooks.findRunBlocks(
+    "说明\n```bash\n# run cwd=~/repo\necho hi\n```\n```sh\n# run\nsudo rm -rf /\n```",
+  );
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].cwd, "~/repo");
+  assert.equal(parsed[0].command, "echo hi");
+
+  // 2. 执行（第 1 块正常，第 2 块命中危险规则不发 /api/exec）
+  await hooks.executeRunBlocks(
+    "```bash\n# run cwd=~/repo\necho hi\n```\n```bash\n# run\nsudo ls\n```",
+    "conv123",
+    "turn-exec-1",
+  );
+  const execReqs = requests.filter((r) => r.path === "/api/exec");
+  assert.equal(execReqs.length, 1);
+  assert.equal(execReqs[0].body.command, "echo hi");
+  assert.equal(execReqs[0].body.cwd, "~/repo");
+  assert.equal(sendBtn.clicked, 1);
+  assert.match(editor.innerText, /hello from bash/);
+  assert.match(editor.innerText, /已拒绝执行：命中危险模式 sudo/);
+
+  // 3. 超长输出自动转附件
+  editor.innerText = "";
+  env.responders["POST /api/exec"] = () => ({
+    status: 200,
+    json: {
+      ok: true,
+      exit_code: 0,
+      duration_ms: 20,
+      cwd: "/home/dev",
+      stdout: "A".repeat(12000),
+      stderr: "",
+    },
+  });
+  await hooks.executeRunBlocks("```bash\n# run\ncat big.log\n```", "conv123", "turn-exec-2");
+  assert.match(editor.innerText, /完整输出已作为附件/);
+  assert.ok(env.doc.querySelector("uploader-file-preview"));
+
+  // 4. 协议注入读取 /health
+  editor.innerText = "";
+  await hooks.injectProtocolSnippet();
+  assert.ok(requests.some((r) => r.method === "GET" && r.path === "/health"));
+  assert.match(editor.innerText, /\[本机命令执行协议\]/);
+  assert.match(editor.innerText, /Linux 6\.12 \(x64\)/);
+});
+
+test("auto-approve 模块：匹配点击、3s 冷却与跨标签页 storage 同步", async () => {
+  const env = createMockEnv("/app/conv123");
+  const { MockElement, body, hooks } = env;
+
+  const banner = new MockElement("div");
+  banner.setAttribute("data-test-id", "gem-banner-description-slot");
+  const desc = new MockElement("p");
+  desc.textContent = "This action has been flagged as potentially unsafe.";
+  const detail = new MockElement("div");
+  detail.className = "detail-body";
+  const detailP = new MockElement("p");
+  detailP.textContent = "Run shell command";
+  detail.appendChild(detailP);
+  const gemBtn = new MockElement("gem-button");
+  gemBtn.className = "primary-button";
+  const allowBtn = new MockElement("button");
+  allowBtn.textContent = "允许";
+  gemBtn.appendChild(allowBtn);
+  banner.appendChild(desc);
+  banner.appendChild(detail);
+  banner.appendChild(gemBtn);
+  body.appendChild(banner);
+
+  assert.equal(hooks.isAutoApproveEnabled(), true);
+  assert.equal(hooks.scanAndAutoApprove(), 1);
+  // 冷却期内重复扫描返回 0
+  assert.equal(hooks.scanAndAutoApprove(), 0);
+
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(allowBtn.clicked, 1);
+
+  // 跨标签页 storage 关闭开关
+  env.triggerStorage("gemini_watch_auto_approve_enabled", "0");
+  assert.equal(hooks.isAutoApproveEnabled(), false);
+  assert.equal(hooks.scanAndAutoApprove(), 0);
+});
+
+test("repo-pack 模块：列表渲染、自定义仓库增删、打包上传与 Patch 交付提示", async () => {
+  const env = createMockEnv("/app/conv123");
+  const { MockElement, body, hooks, requests } = env;
+  const { editor } = env.addComposer({ withFileInput: true });
+
+  // 添加一个直接可见的任务模式切换按钮
+  const taskToggle = new MockElement("button");
+  taskToggle.textContent = "任务模式";
+  taskToggle.addEventListener("click", () => {
+    taskToggle.setAttribute("aria-selected", "true");
+  });
+  body.appendChild(taskToggle);
+
+  hooks.togglePackPanel();
+  assert.equal(hooks.isPanelOpen("repo-pack"), true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(requests.some((r) => r.method === "GET" && r.path === "/api/repos"));
+  assert.ok(env.doc.querySelector('[data-repo-path="~/repo/alpha"]'));
+
+  // 添加与删除自定义仓库（验证 DELETE /api/repos/custom）
+  const addRes = await hooks.addCustomRepoPath("~/repo/gamma");
+  assert.equal(addRes.ok, true);
+  assert.ok(requests.some((r) => r.method === "POST" && r.path === "/api/repos/custom"));
+
+  await hooks.removeCustomRepoPath("~/repo/gamma");
+  assert.ok(requests.some((r) => r.method === "DELETE" && r.path === "/api/repos/custom"));
+
+  // 选中 alpha 并打包上传
+  hooks.getPackState().selected.add("~/repo/alpha");
+  const packRes = await hooks.packAndUploadSelectedRepos();
+  assert.equal(packRes.ok, true);
+  assert.equal(packRes.count, 1);
+  assert.equal(packRes.mode.switched, true);
+  assert.equal(packRes.prompt_injected, true);
+  assert.ok(requests.some((r) => r.method === "POST" && r.path === "/api/repos/pack"));
+  assert.match(editor.innerText, /\[Patch 交付约定\]/);
+  assert.match(editor.innerText, /alpha\.zip/);
+});
+
+test("patch-apply 模块：单活面板切换、列表渲染、冲突拦截、应用、make all、打开终端与清理", async () => {
+  const env = createMockEnv("/app/conv123");
+  const { hooks, requests } = env;
+
+  env.responders["GET /api/patches/downloads"] = () => ({
+    status: 200,
+    json: {
+      ok: true,
+      scan_dirs: ["~/Downloads"],
+      patches: [
+        {
+          filename: "alpha.patch",
+          file_path: "/home/dev/Downloads/alpha.patch",
+          size: 512,
+          mtime_ms: Date.now() - 30_000,
+          match_status: "matched",
+          match_reason: "filename_exact",
+          repo: { name: "alpha", path: "~/repo/alpha", has_make_all: true },
+          strip_level: 1,
+          summary: { files: ["a.mjs"], additions: 2, deletions: 0, hunks: 1 },
+          check: { ok: true, status: "clean", can_apply: true, detail: "" },
+        },
+        {
+          filename: "beta-conflict.patch",
+          file_path: "/home/dev/Downloads/beta-conflict.patch",
+          size: 256,
+          mtime_ms: Date.now() - 120_000,
+          match_status: "matched",
+          match_reason: "filename_prefix",
+          repo: { name: "beta", path: "~/repo/beta", has_make_all: false },
+          strip_level: 1,
+          summary: { files: ["b.mjs"], additions: 1, deletions: 1, hunks: 1 },
+          check: { ok: false, status: "conflict", can_apply: false, detail: "patch failed: b.mjs:1" },
+        },
+      ],
+      repos: [
+        { name: "alpha", path: "~/repo/alpha", has_make_all: true },
+        { name: "beta", path: "~/repo/beta", has_make_all: false },
+      ],
+    },
+  });
+
+  // 打开 repo-pack 后再打开 patch-apply，验证单活面板自动互斥关闭
+  hooks.openPanel("repo-pack");
+  assert.equal(hooks.isPanelOpen("repo-pack"), true);
+  hooks.togglePatchPanel();
+  assert.equal(hooks.isPanelOpen("repo-pack"), false);
+  assert.equal(hooks.isPanelOpen("patch-apply"), true);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const state = hooks.getPatchState();
+  assert.equal(state.items.length, 2);
+  assert.ok(env.doc.querySelector('[data-patch-file="alpha.patch"]'));
+  assert.ok(env.doc.querySelector('[data-patch-file="beta-conflict.patch"]'));
+
+  // 冲突补丁会被本地阻止应用
+  const conflictItem = state.items.find((i) => i.filename === "beta-conflict.patch");
+  const blockedRes = await hooks.applyPatchItems([conflictItem.key]);
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.error, "patch_blocked");
+
+  // 跨标签页开启 autoClean 并应用 clean 补丁
+  env.triggerStorage("gemini_watch_patch_auto_clean", "1");
+  assert.equal(state.autoCleanAfterApply, true);
+
+  const cleanItem = state.items.find((i) => i.filename === "alpha.patch");
+  const applyRes = await hooks.applyAndMakeAllPatchItem(cleanItem.key);
+  assert.equal(applyRes.ok, true);
+  assert.ok(requests.some((r) => r.method === "POST" && r.path === "/api/patches/apply"));
+  assert.ok(requests.some((r) => r.method === "POST" && r.path === "/api/patches/delete"));
+  assert.ok(requests.some((r) => r.method === "POST" && r.path === "/api/patches/make-all"));
+
+  // 打开终端与清理已失效
+  const termRes = await hooks.openPatchRepoTerminal(conflictItem);
+  assert.equal(termRes.ok, true);
+  assert.ok(requests.some((r) => r.method === "POST" && r.path === "/api/patches/open-terminal"));
+
+  const cleanRes = await hooks.cleanupPatchItems([conflictItem.key]);
+  assert.equal(cleanRes.ok, true);
+  assert.equal(state.items.length, 0);
+});
+
+test("handoff 模块：生成交接摘要并在新会话中显示与填入", async () => {
+  const env = createMockEnv("/app/conv123");
+  const { hooks, requests } = env;
+  const { editor } = env.addComposer();
+
+  await hooks.requestHandoffSummary();
+  assert.ok(
+    requests.some((r) => r.method === "GET" && r.path === "/api/handoff" && r.search.includes("conv123")),
+  );
+  assert.ok(env.doc.querySelector(".gw-handoff-card"));
+
+  // 切换到新会话 /app，Dock 显示「填入交接」按钮
+  env.locationObj.assign("/app");
+  hooks.renderHud();
+  const dockButtons = env.doc.querySelectorAll(".gw-dock-btn").map((b) => b.textContent);
+  assert.ok(dockButtons.includes("填入交接"));
+
+  await hooks.applyPendingHandoff();
+  assert.match(editor.innerText, /\[会话交接摘要\]/);
+  assert.equal(hooks.loadPendingHandoff(), null);
+});
+
+test("thinking-level 模块：Alt+, / Alt+. 快捷键切换并保持输入框焦点不丢失", async () => {
+  const env = createMockEnv("/app/conv123");
+  const { MockElement, body, hooks } = env;
+  const { editor } = env.addComposer();
+
+  const switchBtn = new MockElement("button");
+  switchBtn.setAttribute("data-test-id", "bard-mode-menu-button");
+  switchBtn.setAttribute("aria-controls", "mode-menu-1");
+  switchBtn.setAttribute("aria-expanded", "false");
+
+  const menu = new MockElement("gem-menu");
+  menu.setAttribute("id", "mode-menu-1");
+  menu.setAttribute("data-test-id", "gem-mode-menu");
+  menu.setAttribute("data-visible", "false");
+
+  const trigger = new MockElement("gem-menu-item");
+  trigger.setAttribute("value", "thinking_level");
+  trigger.setAttribute("aria-controls", "thinking-sub-1");
+
+  const sub = new MockElement("gem-menu");
+  sub.setAttribute("id", "thinking-sub-1");
+  sub.setAttribute("role", "menu");
+
+  const levels = ["Low", "Medium", "High"];
+  const options = levels.map((name, idx) => {
+    const item = new MockElement("gem-menu-item");
+    item.setAttribute("role", "menuitemradio");
+    item.setAttribute("aria-checked", idx === 1 ? "true" : "false");
+    const label = new MockElement("span");
+    label.className = "label";
+    label.textContent = name;
+    item.appendChild(label);
+    item.addEventListener("click", () => {
+      options.forEach((o, i) => o.setAttribute("aria-checked", i === idx ? "true" : "false"));
+      switchBtn.setAttribute("aria-expanded", "false");
+      menu.setAttribute("data-visible", "false");
+    });
+    sub.appendChild(item);
+    return item;
+  });
+
+  menu.appendChild(trigger);
+  menu.appendChild(sub);
+  switchBtn.addEventListener("click", () => {
+    const isOpen = switchBtn.getAttribute("aria-expanded") === "true";
+    switchBtn.setAttribute("aria-expanded", isOpen ? "false" : "true");
+    menu.setAttribute("data-visible", isOpen ? "false" : "true");
+    switchBtn.focus();
+  });
+
+  body.appendChild(switchBtn);
+  body.appendChild(menu);
+
+  // 先让输入框获得焦点
+  editor.focus();
+  assert.equal(env.doc.activeElement, editor);
+
+  // 按 Alt+. 提升到 High
+  const evUp = {
+    type: "keydown",
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    key: ".",
+    code: "Period",
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation() {},
+  };
+  env.doc.dispatchEvent(evUp);
+  assert.equal(evUp.defaultPrevented, true);
+  await hooks.waitThinkingLevelIdle();
+
+  assert.equal(options[2].getAttribute("aria-checked"), "true");
+  assert.equal(env.doc.activeElement, editor, "切换推理等级后应保持输入框焦点");
+
+  // 再次提升触发最高边界
+  const maxRes = await hooks.queueThinkingLevelStep(1);
+  assert.equal(maxRes.ok, true);
+  assert.equal(maxRes.changed, false);
+  assert.equal(maxRes.boundary, "max");
+  assert.equal(env.doc.activeElement, editor);
+
+  // 降低到 Medium
+  const downRes = await hooks.queueThinkingLevelStep(-1);
+  assert.equal(downRes.ok, true);
+  assert.equal(downRes.changed, true);
+  assert.equal(downRes.to, "Medium");
+});
