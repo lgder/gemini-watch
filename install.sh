@@ -17,12 +17,14 @@ UNIT_DST="$HOME/.config/systemd/user/$UNIT_NAME"
 DRY_RUN=0
 UNINSTALL=0
 MIGRATE=0
+NO_BUILD=0
 
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --uninstall) UNINSTALL=1 ;;
     --migrate) MIGRATE=1 ;;
+    --no-build) NO_BUILD=1 ;;
     -h | --help)
       sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -59,8 +61,8 @@ command -v node >/dev/null || {
   exit 1
 }
 
-if [ ! -f "$SCRIPT_DIR/dist/gemini-watch.user.js" ]; then
-  echo "未发现 dist/gemini-watch.user.js，自动执行构建..."
+if [ "$NO_BUILD" -eq 0 ] || [ ! -f "$SCRIPT_DIR/dist/gemini-watch.user.js" ]; then
+  echo "正在构建 dist/gemini-watch.user.js..."
   run node "$SCRIPT_DIR/scripts/build-userscript.mjs"
 fi
 

@@ -74,21 +74,26 @@ async function dispatchReplyPipeline(payload) {
     }
   }
 
+  const tasks = [];
   if (payload.skipDeliver !== true) {
-    try {
-      await deliverReply(payload);
-    } catch (error) {
-      console.warn("[gemini-watch]", error?.message ?? error);
-    }
+    tasks.push(
+      deliverReply(payload).catch((error) => {
+        console.warn("[gemini-watch]", error?.message ?? error);
+      }),
+    );
   }
-
-  for (const hook of replyCompleteHooks) {
-    try {
-      await hook(payload);
-    } catch (err) {
-      console.warn("[gemini-watch] onReplyComplete error", err);
-    }
-  }
+  tasks.push(
+    (async () => {
+      for (const hook of replyCompleteHooks) {
+        try {
+          await hook(payload);
+        } catch (err) {
+          console.warn("[gemini-watch] onReplyComplete error", err);
+        }
+      }
+    })(),
+  );
+  await Promise.allSettled(tasks);
 }
 
 export function scan() {

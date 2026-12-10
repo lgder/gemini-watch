@@ -168,7 +168,7 @@ export async function deliverReply(payload) {
   if (!result.ok) {
     throw new Error(result.code ?? result.error ?? result.ack ?? `HTTP ${result.status}`);
   }
-  console.info("[gemini-watch] delivered", { ack: result.ack, chars: result.chars });
+  console.info("[gemini-watch] delivered", { chars: result.chars, silent: result.silent, hooks: result.hooks ?? {} });
   return result;
 }
 

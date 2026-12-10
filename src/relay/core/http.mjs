@@ -152,8 +152,12 @@ export function createRouter({
       const body = parsed.body;
       lastHello = {
         at: new Date().toISOString(),
+        client: typeof body?.client === "string" ? body.client.slice(0, 64) : null,
         url: typeof body?.url === "string" ? body.url : "",
         version: typeof body?.version === "string" ? body.version : null,
+        modules: Array.isArray(body?.modules)
+          ? body.modules.filter((m) => typeof m === "string").slice(0, 32)
+          : [],
       };
       log("userscript_attached", { url: lastHello.url, version: lastHello.version });
       sendJSON(res, 200, { ok: true, state_dir: config.stateDir });

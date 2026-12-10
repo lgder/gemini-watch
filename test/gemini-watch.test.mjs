@@ -512,7 +512,7 @@ function createMockEnv(initialPath = "/app/conv123") {
         item: { name: body.path.split("/").pop(), path: body.path, exists: true, custom: true },
       },
     }),
-    "DELETE /api/repos/custom": () => ({ status: 200, json: { ok: true } }),
+    "POST /api/repos/custom/remove": () => ({ status: 200, json: { ok: true } }),
     "POST /api/repos/pack": (body) => {
       const stem =
         String(body.path || "repo")
@@ -1084,13 +1084,13 @@ test("repo-pack 模块：列表渲染、自定义仓库增删、打包上传与 
   assert.ok(requests.some((r) => r.method === "GET" && r.path === "/api/repos"));
   assert.ok(env.doc.querySelector('[data-repo-path="~/repo/alpha"]'));
 
-  // 添加与删除自定义仓库（验证 DELETE /api/repos/custom）
+  // 添加与删除自定义仓库（验证 POST /api/repos/custom/remove）
   const addRes = await hooks.addCustomRepoPath("~/repo/gamma");
   assert.equal(addRes.ok, true);
   assert.ok(requests.some((r) => r.method === "POST" && r.path === "/api/repos/custom"));
 
   await hooks.removeCustomRepoPath("~/repo/gamma");
-  assert.ok(requests.some((r) => r.method === "DELETE" && r.path === "/api/repos/custom"));
+  assert.ok(requests.some((r) => r.method === "POST" && r.path === "/api/repos/custom/remove"));
 
   // 选中 alpha 并打包上传
   hooks.getPackState().selected.add("~/repo/alpha");

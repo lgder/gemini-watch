@@ -505,18 +505,23 @@ export default {
       { auth: true },
     );
 
-    const handleCustomRemove = async (req, res) => {
-      const parsed = await ctx.http.readJsonBody(req, ctx.config.maxBodyBytes);
-      if (!parsed.ok) {
-        ctx.http.sendJSON(res, parsed.status, { ok: false, error: parsed.error });
-        return;
+    const handleCustomRemove = async (req, res, { url } = {}) => {
+      const queryPath = url?.searchParams?.get("path")?.trim() || "";
+      let targetPath = queryPath;
+      if (!targetPath) {
+        const parsed = await ctx.http.readJsonBody(req, ctx.config.maxBodyBytes);
+        if (!parsed.ok) {
+          ctx.http.sendJSON(res, parsed.status, { ok: false, error: parsed.error });
+          return;
+        }
+        targetPath = parsed.body?.path;
       }
-      const removed = ctx.repos.removeCustomRepoPath(parsed.body?.path);
+      const removed = ctx.repos.removeCustomRepoPath(targetPath);
       if (!removed.ok) {
         ctx.http.sendJSON(res, removed.status ?? 400, { ok: false, error: removed.error });
         return;
       }
-      ctx.log("repo_custom_removed", { path: parsed.body?.path });
+      ctx.log("repo_custom_removed", { path: targetPath });
       ctx.http.sendJSON(res, 200, removed);
     };
 

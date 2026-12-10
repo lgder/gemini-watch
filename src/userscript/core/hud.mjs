@@ -943,8 +943,12 @@ export function renderHud() {
   }
 }
 
+let keyListenerBound = false;
+
 export function initHudKeyListener() {
+  if (keyListenerBound) return;
   if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  keyListenerBound = true;
   document.addEventListener(
     "keydown",
     (event) => {

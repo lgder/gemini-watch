@@ -116,7 +116,7 @@ export default {
 
     async function removeCustomRepoPath(targetPath) {
       try {
-        const res = await relay.relayDelete("/api/repos/custom", { path: targetPath });
+        const res = await relay.relayPost("/api/repos/custom/remove", { path: targetPath });
         if (!res.ok) {
           packState.errorText = `移除失败：${res.error || `HTTP ${res.status}`}`;
           renderHud();

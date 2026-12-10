@@ -42,7 +42,7 @@ function buildBanner(version, modules) {
   const fragments = modules.map((m) => m.descriptionFragment).filter(Boolean);
   const description =
     fragments.length > 0
-      ? `Gemini 网页增强与本机 Relay 联动：回复归档，支持${fragments.join("、")}`
+      ? `Gemini 网页增强与本机 Relay 联动：回复归档，支持 ${fragments.join("、")}`
       : "Gemini 网页增强与本机 Relay 联动：模块化回复归档与本机工具集成";
 
   return [
