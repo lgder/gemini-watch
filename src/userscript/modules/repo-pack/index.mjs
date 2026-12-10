@@ -183,7 +183,7 @@ export default {
         for (let i = 0; i < targets.length; i += 1) {
           const targetPath = targets[i];
           const isManual = manualAdded && targetPath === manualTrimmed;
-          const shortName = targetPath.split("/").filter(Boolean).pop() || targetPath;
+          const shortName = targetPath.split(/[\\/]/).filter(Boolean).pop() || targetPath;
           packState.statusText = `正在打包 (${i + 1}/${targets.length})：${shortName}…`;
           renderHud();
 

@@ -24,20 +24,16 @@ lint: ## Syntax check all JS/shell files and run oxlint if installed
 	node scripts/lint.mjs
 
 test: build ## Run Node test suite (builds userscript first)
-	node --test test/*.test.mjs
+	node --test test/relay.test.mjs test/gemini-watch.test.mjs
 
 clean: ## Remove generated build artifacts
-	rm -rf dist
+	node -e "import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))"
 
-deploy: build ## Deploy systemd user service and verify /health
-	./install.sh --no-build
-	@curl -fsS "$(HEALTH_URL)" >/dev/null
-	@echo "deploy verified: $(HEALTH_URL)"
+deploy: build ## Deploy local background service (systemd/launchd/Task Scheduler) and verify /health
+	node scripts/install.mjs --no-build
 
-deploy-dry-run: ## Preview install.sh actions without making changes
-	./install.sh --dry-run
+deploy-dry-run: ## Preview service installation actions without making changes
+	node scripts/install.mjs --dry-run
 
-deploy-migrate: build ## Stop legacy chatgpt-watch-relay, deploy, and verify /health
-	./install.sh --no-build --migrate
-	@curl -fsS "$(HEALTH_URL)" >/dev/null
-	@echo "deploy verified: $(HEALTH_URL)"
+deploy-migrate: build ## Stop legacy chatgpt-watch-relay (Linux), deploy, and verify /health
+	node scripts/install.mjs --no-build --migrate

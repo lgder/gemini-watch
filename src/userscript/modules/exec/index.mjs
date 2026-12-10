@@ -10,15 +10,35 @@ const FALLBACK_STORAGE_KEY = "gemini_watch_pending_fallback";
 const DANGER_PATTERNS = [
   {
     name: "rm-root-or-home",
-    re: /\brm\s+[^\n]*\s(?:\/(?:\s|$)|\/\*|~\/?(?:\s|$)|\$HOME(?:\s|$))/,
+    re: /\brm\s+[^\n]*\s(?:"?\/[*"]?(?:\s|$)|"?~[\\/]?["']?(?:\s|$)|"?\$HOME[\\/]?["']?(?:\s|$))/i,
+  },
+  {
+    name: "win-rm-root-or-home",
+    re: /\b(?:remove-item|ri|rm|del|erase|rd|rmdir)\b[^\n]*?(?:(?:^|[\s"'=])[a-z]:[\\/](?:\*|"|'|$|\s)|(?:^|[\s"'=])~[\\/]?(?:["']|\s|$)|(?:^|[\s"'=])\$home[\\/]?(?:["']|\s|$)|\$env:(?:userprofile|systemroot|windir)\b|(?:^|[\s"'=])[a-z]:[\\/]windows(?:[\\/]|["']|\s|$))/i,
   },
   { name: "mkfs", re: /\bmkfs(?:\.\w+)?\b/ },
+  {
+    name: "win-disk-format",
+    re: /(?:\b(?:format-volume|clear-disk|initialize-disk|remove-partition|diskpart|bcdedit)\b|(?:^|[\s;|&])format(?:\.com)?\s+[a-z]:|\bvssadmin\s+delete\s+shadows\b)/i,
+  },
   { name: "dd-to-block-device", re: /\bdd\b[^\n]*\bof=\/dev\/(?!null\b|zero\b)/ },
   { name: "fork-bomb", re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/ },
-  { name: "power-state", re: /\b(?:shutdown|reboot|poweroff|halt)\b/ },
+  {
+    name: "power-state",
+    re: /\b(?:shutdown|reboot|poweroff|halt|stop-computer|restart-computer)\b/i,
+  },
   { name: "write-block-device", re: />\s*\/dev\/(?:sd|nvme|vd|hd)/ },
   { name: "chmod-root", re: /\bchmod\s+-R\s+(?:777|a\+rwx)\s+\/(?:\s|$)/ },
-  { name: "curl-pipe-shell", re: /\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:bash|sh|zsh)\b/ },
+  {
+    name: "curl-pipe-shell",
+    re: /\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest)\b[\s\S]*?\|\s*(?:sudo\s+)?(?:bash|sh|zsh|iex|invoke-expression)\b/i,
+  },
+  {
+    name: "ps-download-exec",
+    re: /(?:downloadstring\s*\(|\[scriptblock\]::create\s*\(|\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:ec|e|en|enc|encodedcommand)\b)/i,
+  },
+  { name: "win-uac-elevate", re: /\b(?:start-process|saps|start)\b[^\n]*\s-verb\s+runas\b/i },
+  { name: "win-reg-hklm", re: /\b(?:reg\s+delete|remove-item)\b[^\n]*\b(?:hklm|hkey_local_machine)\b/i },
   { name: "sudo", re: /(?:^|[\s;|&("'])sudo(?:\s|$)/ },
 ];
 
@@ -53,8 +73,12 @@ export default {
     const fallbackCards = [];
 
     function firstDangerPattern(command) {
+      const raw = String(command ?? "");
+      const normalized = raw.replace(/`(?=[a-zA-Z0-9_-])/g, "");
       for (const item of DANGER_PATTERNS) {
-        if (item.re.test(command)) return item.name;
+        if (item.re.test(raw) || (normalized !== raw && item.re.test(normalized))) {
+          return item.name;
+        }
       }
       return null;
     }
@@ -110,7 +134,7 @@ export default {
 
     function truncateForChat(text) {
       if (text.length <= EXEC_MESSAGE_MAX_CHARS) return text;
-      return `${text.slice(0, EXEC_MESSAGE_MAX_CHARS - 160)}\n\n（结果过长已截断，完整输出见本机 ~/.local/state/gemini-watch/exec.jsonl）`;
+      return `${text.slice(0, EXEC_MESSAGE_MAX_CHARS - 160)}\n\n（结果过长已截断，完整输出见本机 relay 状态目录下的 exec.jsonl）`;
     }
 
     function formatExecResult(index, total, block, result) {
@@ -435,6 +459,7 @@ export default {
         max_output_bytes: 128 * 1024,
         max_command_bytes: 8 * 1024,
         os: "Linux",
+        shell: "bash -lc",
         offline: true,
       };
       try {
@@ -453,6 +478,7 @@ export default {
           ? meta.allowed_roots
           : [cwd];
       const osLabel = meta.os || "Linux";
+      const shellLabel = meta.shell || "bash -lc";
       const timeoutS = Math.max(1, Math.round((meta.timeout_ms || EXEC_TIMEOUT_MS) / 1000));
       const maxTimeoutS = Math.max(
         timeoutS,
@@ -467,12 +493,12 @@ export default {
 
       return [
         "[本机命令执行协议]",
-        "需要在本机执行 bash 命令时，请输出 fenced 代码块，且代码块第一行必须是：",
+        "需要在本机执行命令时，请输出 fenced 代码块，且代码块第一行必须是：",
         "- `# run`（在默认工作目录执行）",
         "- 或 `# run cwd=<路径>`（切换本次工作目录，支持 `~`）",
         `- 可选 \`timeout=<秒>\` 覆盖单块超时（可与 \`cwd=<路径>\` 混用，如 \`# run cwd=~/repo timeout=${maxTimeoutS}\`，上限 ${maxTimeoutS}s）`,
         "运行环境与限制：",
-        `- ${osLabel}，\`bash -lc\`；${cwdRule}`,
+        `- ${osLabel}，\`${shellLabel}\`；${cwdRule}`,
         `- 单条回复最多 ${EXEC_LIMIT_PER_TURN} 块，不限会话总次数；各 \`# run\` 块在独立子 shell 中执行（前一块 \`cd\` 不影响下一块）`,
         `- 默认超时 ${timeoutS}s（单块最高 ${maxTimeoutS}s），单命令上限 ${cmdKiB} KiB，stdout/stderr 各上限 ${outKiB} KiB`,
         `- 回传消息超过 ${EXEC_MESSAGE_MAX_CHARS} 字符时优先自动打包为 Markdown 附件上传，失败则降级截断为纯文本回传`,

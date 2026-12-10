@@ -8,7 +8,7 @@ import {
   resolveDirInsideRoots,
   utf8Bytes,
 } from "../../core/config.mjs";
-import { decodeUtf8BufferSafe, runShellCommand } from "../../core/process.mjs";
+import { decodeUtf8BufferSafe, resolveExecShell, runShellCommand } from "../../core/process.mjs";
 
 export const EXEC_MIN_TIMEOUT_MS = 1000;
 export const EXEC_MAX_TIMEOUT_MS = 120000;
@@ -18,12 +18,13 @@ export const EXEC_MAX_COMMAND_BYTES = 8 * 1024;
 
 export { decodeUtf8BufferSafe };
 
-export function resolveExecCwd(rawCwd, { defaultCwd, allowedRoots } = {}) {
+export function resolveExecCwd(rawCwd, { defaultCwd, allowedRoots, platform = process.platform } = {}) {
   const effectiveDefault = defaultCwd ?? os.homedir();
   const effectiveRoots = allowedRoots ?? [effectiveDefault];
   return resolveDirInsideRoots(rawCwd, {
     defaultCwd: effectiveDefault,
     allowedRoots: effectiveRoots,
+    platform,
   });
 }
 
@@ -32,9 +33,14 @@ export default {
   order: 10,
   register(ctx) {
     const env = ctx.config.env;
+    const platform = ctx.config.platform ?? process.platform;
     const enabled = (env.EXEC_ENABLED ?? "1") !== "0";
-    const defaultCwd = expandHomePath(env.EXEC_CWD?.trim() || ctx.config.defaultCwd, os.homedir());
-    const allowedRoots = parseAllowedRoots(env.EXEC_ALLOWED_ROOTS, defaultCwd);
+    const defaultCwd = expandHomePath(
+      env.EXEC_CWD?.trim() || ctx.config.defaultCwd,
+      os.homedir(),
+      { platform },
+    );
+    const allowedRoots = parseAllowedRoots(env.EXEC_ALLOWED_ROOTS, defaultCwd, { platform });
     const timeoutMsDefault = clampInt(
       env.EXEC_TIMEOUT_MS,
       EXEC_MIN_TIMEOUT_MS,
@@ -50,6 +56,7 @@ export default {
     const maxCommandBytes = EXEC_MAX_COMMAND_BYTES;
     const jsonlPath = ctx.config.execJsonlPath;
     const osInfo = `${os.type()} ${os.release()} (${os.arch()})`;
+    const shellInfo = resolveExecShell({ platform, env });
 
     let execBusy = false;
 
@@ -61,6 +68,8 @@ export default {
       maxTimeoutMs: EXEC_MAX_TIMEOUT_MS,
       maxOutputBytes,
       maxCommandBytes,
+      shell: shellInfo.label,
+      shellKind: shellInfo.kind,
     });
 
     ctx.registerService("exec", {
@@ -68,7 +77,7 @@ export default {
       allowedRoots,
       getConfig,
       runCommand: ({ command, cwd, timeoutMs = timeoutMsDefault }) =>
-        runShellCommand({ command, cwd, timeoutMs, maxOutputBytes, env }),
+        runShellCommand({ command, cwd, timeoutMs, maxOutputBytes, env, platform }),
     });
 
     ctx.registerHealth("exec", () => ({
@@ -81,7 +90,8 @@ export default {
       max_output_bytes: maxOutputBytes,
       max_command_bytes: maxCommandBytes,
       os: osInfo,
-      shell: "/bin/bash -lc",
+      shell: shellInfo.label,
+      shell_kind: shellInfo.kind,
       jsonl: jsonlPath,
       busy: execBusy,
     }));
@@ -119,7 +129,7 @@ export default {
           return;
         }
 
-        const cwdCheck = resolveExecCwd(body?.cwd, { defaultCwd, allowedRoots });
+        const cwdCheck = resolveExecCwd(body?.cwd, { defaultCwd, allowedRoots, platform });
         if (!cwdCheck.ok) {
           ctx.log("exec_rejected", { error: cwdCheck.error, cwd: cwdCheck.cwd });
           ctx.http.sendJSON(res, cwdCheck.status, {
@@ -163,7 +173,7 @@ export default {
 
         let result;
         try {
-          result = await runShellCommand({ command, cwd, timeoutMs, maxOutputBytes, env });
+          result = await runShellCommand({ command, cwd, timeoutMs, maxOutputBytes, env, platform });
         } finally {
           execBusy = false;
         }

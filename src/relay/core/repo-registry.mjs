@@ -4,6 +4,7 @@ import {
   PACK_DEFAULT_SCAN_ROOTS,
   errorCode,
   expandHomePath,
+  pathKey,
   realpathOrResolved,
   resolveDirInsideRoots,
   shortenHomePath,
@@ -80,9 +81,9 @@ export function createRepoRegistry({
       throw new TypeError("registerPreset requires { path, name?, group? }");
     }
     const expanded = expandHomePath(preset.path, defaultCwd);
-    const resolved = realpathOrResolved(expanded);
+    const resolvedKey = pathKey(realpathOrResolved(expanded));
     const exists = registeredPresets.some(
-      (p) => realpathOrResolved(expandHomePath(p.path, defaultCwd)) === resolved,
+      (p) => pathKey(realpathOrResolved(expandHomePath(p.path, defaultCwd))) === resolvedKey,
     );
     if (!exists) {
       registeredPresets.push({
@@ -104,12 +105,13 @@ export function createRepoRegistry({
         const rawPath = typeof item === "string" ? item : item?.path;
         if (typeof rawPath !== "string" || !rawPath.trim()) continue;
         const expanded = expandHomePath(rawPath, defaultCwd);
-        const key = realpathOrResolved(expanded);
+        const resolved = realpathOrResolved(expanded);
+        const key = pathKey(resolved);
         if (seen.has(key)) continue;
         seen.add(key);
         out.push({
           path: shortenHomePath(expanded),
-          resolved: key,
+          resolved,
           added_at: typeof item?.added_at === "string" ? item.added_at : null,
         });
       }
@@ -143,8 +145,9 @@ export function createRepoRegistry({
       if (!rawPath) continue;
       const expanded = expandHomePath(rawPath, defaultCwd);
       const resolved = realpathOrResolved(expanded);
-      if (seen.has(resolved)) continue;
-      seen.add(resolved);
+      const key = pathKey(resolved);
+      if (seen.has(key)) continue;
+      seen.add(key);
       out.push({
         stem:
           typeof item?.stem === "string" && item.stem.trim()
@@ -166,8 +169,9 @@ export function createRepoRegistry({
   function recordRecentPack(entry, overrideConfigPath = configPath) {
     try {
       const existing = readRepoPacksConfig(overrideConfigPath);
+      const entryKey = pathKey(entry.resolved);
       const prev = normalizeRecentPacks(existing.recent_packs).filter(
-        (item) => item.resolved !== entry.resolved,
+        (item) => pathKey(item.resolved) !== entryKey,
       );
       const next = [
         {
@@ -248,7 +252,8 @@ export function createRepoRegistry({
       };
     }
     const existing = loadCustomRepoPaths();
-    if (!existing.some((item) => item.resolved === check.cwd)) {
+    const targetKey = pathKey(check.cwd);
+    if (!existing.some((item) => pathKey(item.resolved) === targetKey)) {
       existing.push({
         path: shortenHomePath(check.cwd),
         resolved: check.cwd,
@@ -265,10 +270,10 @@ export function createRepoRegistry({
     if (!trimmed) {
       return { ok: false, status: 400, error: "empty_path" };
     }
-    const targetResolved = realpathOrResolved(expandHomePath(trimmed, defaultCwd));
+    const targetKey = pathKey(realpathOrResolved(expandHomePath(trimmed, defaultCwd)));
     const existing = loadCustomRepoPaths();
     const next = existing.filter(
-      (item) => item.resolved !== targetResolved && item.path !== trimmed,
+      (item) => pathKey(item.resolved) !== targetKey && item.path !== trimmed,
     );
     saveCustomRepoPaths(next);
     return { ok: true, custom_paths: next.map((c) => c.path) };
@@ -288,28 +293,34 @@ export function createRepoRegistry({
       custom: "自定义位置",
     };
 
-    // 1. 先放入预设项目（保持预设顺序）
+    // 1. 先放入预设项目（保持预设顺序，跳过本地不存在的预设项）
     for (const preset of overridePresets) {
       const info = inspectRepoCandidate(preset.path, {
         name: preset.name,
         group: preset.group,
         preset: true,
       });
-      if (!byResolved.has(info.resolved)) {
-        byResolved.set(info.resolved, info);
+      if (!info.exists) continue;
+      const key = pathKey(info.resolved);
+      if (!byResolved.has(key)) {
+        byResolved.set(key, info);
       }
     }
 
     // 2. 扫描默认根目录下一级子目录
-    const expandedRoots = overrideScanRoots.map((root) => ({
-      raw: root,
-      expanded: expandHomePath(root, defaultCwd),
-      group: root.includes("wps.cn/drive")
-        ? "drive"
-        : root === "~/repo" || path.basename(root) === "repo"
-          ? "repo"
-          : "other",
-    }));
+    const expandedRoots = overrideScanRoots.map((root) => {
+      const normalized = String(root ?? "").replace(/\\/g, "/");
+      const base = path.posix.basename(normalized).toLowerCase();
+      return {
+        raw: root,
+        expanded: expandHomePath(root, defaultCwd),
+        group: normalized.includes("wps.cn/drive")
+          ? "drive"
+          : base === "repo" || base === "repos"
+            ? "repo"
+            : "other",
+      };
+    });
     for (const rootInfo of expandedRoots) {
       let entries;
       try {
@@ -335,21 +346,23 @@ export function createRepoRegistry({
           group: rootInfo.group,
           preset: false,
         });
-        if (!byResolved.has(info.resolved)) {
-          byResolved.set(info.resolved, info);
+        const key = pathKey(info.resolved);
+        if (!byResolved.has(key)) {
+          byResolved.set(key, info);
         }
       }
     }
 
-    // 3. 合并本地保存的自定义路径
+    // 3. 合并本地保存的自定义路径（即使暂时不存在也保留，方便用户查看与删除）
     const customSaved = loadCustomRepoPaths(overrideConfigPath);
     for (const item of customSaved) {
-      const existing = byResolved.get(item.resolved);
+      const key = pathKey(item.resolved);
+      const existing = byResolved.get(key);
       if (existing) {
         existing.custom = true;
       } else {
         byResolved.set(
-          item.resolved,
+          key,
           inspectRepoCandidate(item.path, {
             group: "custom",
             preset: false,
@@ -365,7 +378,7 @@ export function createRepoRegistry({
     for (const entry of recentPacks) {
       if (recentItems.length >= RECENT_REPOS_DISPLAY_MAX) break;
       const base =
-        byResolved.get(entry.resolved) ??
+        byResolved.get(pathKey(entry.resolved)) ??
         inspectRepoCandidate(entry.path, {
           group: "recent",
           preset: false,

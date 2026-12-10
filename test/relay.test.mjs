@@ -11,10 +11,28 @@ import { createRelayServer } from "../src/relay/index.mjs";
 import {
   clampInt,
   expandHomePath,
+  findExecutableInPath,
   isInsideRoot,
   parseAllowedRoots,
+  resolveStateDir,
+  shortenHomePath,
 } from "../src/relay/core/config.mjs";
+import {
+  buildPowerShellEncodedScript,
+  buildShellInvocation,
+  resolveExecShell,
+} from "../src/relay/core/process.mjs";
 import { createRepoRegistry, deriveArchiveStem } from "../src/relay/core/repo-registry.mjs";
+import {
+  encodeUtf16LeWithBom,
+  escapeSystemdValue,
+  escapeXml,
+  parseCliArgs,
+  renderLaunchdPlist,
+  renderSystemdUnit,
+  renderWindowsSupervisorScript,
+  renderWindowsTaskXml,
+} from "../scripts/install.mjs";
 import { decodeUtf8BufferSafe, resolveExecCwd } from "../src/relay/modules/exec/index.mjs";
 import { buildHandoffSummary } from "../src/relay/modules/handoff/index.mjs";
 import { packRepoArchive } from "../src/relay/modules/repo-pack/index.mjs";
@@ -116,7 +134,7 @@ async function startInProcessRelay(options = {}) {
     stateDir,
     logger: () => {},
     ...options,
-    env: { ...process.env, ...(options.env ?? {}) },
+    env: { ...process.env, ...options.env },
   });
   const info = await relay.start();
   return {
@@ -147,7 +165,7 @@ test("expandHomePath, isInsideRoot, clampInt, and decodeUtf8BufferSafe work as e
   assert.equal(isInsideRoot("/home/dev/..cache", "/home/dev"), true);
   assert.equal(isInsideRoot("/home/dev-other", "/home/dev"), false);
   assert.equal(isInsideRoot("/etc", "/home/dev"), false);
-  assert.deepEqual(parseAllowedRoots(":", home), [fs.realpathSync(home)]);
+  assert.deepEqual(parseAllowedRoots(":", home, { platform: "linux", homeDir: home }), [path.posix.resolve(home)]);
 
   assert.equal(clampInt(null, 1, 20, 8), 8);
   assert.equal(clampInt(undefined, 1, 20, 8), 8);
@@ -169,7 +187,7 @@ test("resolveExecCwd enforces allowedRoots and catches symlink escapes", () => {
   const outside = makeTempDir("gw-out-");
   const escapeLink = path.join(root, "escape");
   fs.mkdirSync(inside);
-  fs.symlinkSync(outside, escapeLink);
+  fs.symlinkSync(outside, escapeLink, process.platform === "win32" ? "junction" : "dir");
 
   try {
     const okRes = resolveExecCwd("alpha", { defaultCwd: root, allowedRoots: [root] });
@@ -232,7 +250,9 @@ test("Core HTTP enforces loopback Host, X-Gemini-Watch-Token auth, no CORS, and 
     // 3. Token persisted at <stateDir>/token with 0600 permissions
     const tokenPath = path.join(relay.stateDir, "token");
     assert.equal(fs.existsSync(tokenPath), true);
-    assert.equal(fs.statSync(tokenPath).mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(tokenPath).mode & 0o777, 0o600);
+    }
     const tokenRes = await fetch(`${relay.baseUrl}/api/token`);
     assert.equal(tokenRes.status, 200);
     assert.equal(tokenRes.headers.get("access-control-allow-origin"), null);
@@ -401,12 +421,17 @@ test("POST /api/exec runs commands, enforces cwd boundary, handles timeout, trun
     assert.equal(health.exec.timeout_ms, 5000);
     assert.equal(health.exec.max_output_bytes, 2048);
 
+    const nodeCmd =
+      process.platform === "win32"
+        ? `& '${process.execPath.replace(/'/g, "''")}'`
+        : `'${process.execPath.replace(/'/g, "'\\''")}'`;
+
     // 1. Normal execution in allowed subdirectory
     const resOk = await fetch(`${relay.baseUrl}/api/exec`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
       body: JSON.stringify({
-        command: "pwd && echo err >&2",
+        command: `${nodeCmd} -e "process.stdout.write(process.cwd() + String.fromCharCode(10)); process.stderr.write('err' + String.fromCharCode(10));"`,
         cwd: "alpha",
         conversation_id: "conv-exec-1",
         turn_id: "turn-1",
@@ -424,7 +449,7 @@ test("POST /api/exec runs commands, enforces cwd boundary, handles timeout, trun
     const resForbidden = await fetch(`${relay.baseUrl}/api/exec`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
-      body: JSON.stringify({ command: "pwd", cwd: outside }),
+      body: JSON.stringify({ command: `${nodeCmd} -e "console.log(process.cwd())"`, cwd: outside }),
     });
     assert.equal(resForbidden.status, 403);
     assert.equal((await resForbidden.json()).error, "cwd_not_allowed");
@@ -434,7 +459,7 @@ test("POST /api/exec runs commands, enforces cwd boundary, handles timeout, trun
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
       body: JSON.stringify({
-        command: `${process.execPath} -e "process.stdout.write('x'.repeat(4096))"`,
+        command: `${nodeCmd} -e "process.stdout.write('x'.repeat(4096))"`,
         conversation_id: "conv-exec-1",
       }),
     });
@@ -447,7 +472,7 @@ test("POST /api/exec runs commands, enforces cwd boundary, handles timeout, trun
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
       body: JSON.stringify({
-        command: "sleep 10",
+        command: `${nodeCmd} -e "setTimeout(() => {}, 10000)"`,
         timeout_ms: 1000,
         conversation_id: "conv-exec-timeout",
       }),
@@ -461,12 +486,12 @@ test("POST /api/exec runs commands, enforces cwd boundary, handles timeout, trun
       fetch(`${relay.baseUrl}/api/exec`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
-        body: JSON.stringify({ command: "sleep 0.25; echo first" }),
+        body: JSON.stringify({ command: `${nodeCmd} -e "setTimeout(() => console.log('first'), 300)"` }),
       }),
       fetch(`${relay.baseUrl}/api/exec`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
-        body: JSON.stringify({ command: "echo second" }),
+        body: JSON.stringify({ command: `${nodeCmd} -e "console.log('second')"` }),
       }),
     ]);
     assert.deepEqual([r1.status, r2.status].sort(), [200, 409]);
@@ -662,8 +687,8 @@ test("packRepoArchive handles git, bare-git, and non-git dirs; HTTP /api/repos* 
     assert.equal(listRes.status, 200);
     const listData = await listRes.json();
     assert.equal(listData.ok, true);
-    assert.ok(listData.items.some((i) => i.name === "gemini-watch" && i.preset === true));
     assert.ok(listData.items.some((i) => i.name === "alpha" && i.exists === true));
+    assert.ok(listData.items.every((i) => !i.preset || i.exists));
 
     // Add custom path
     const addRes = await fetch(`${relay.baseUrl}/api/repos/custom`, {
@@ -870,12 +895,16 @@ test("HTTP /api/patches/* covers downloads, inspect, apply, conflict block, hist
   const repoA = path.join(scanDir, "alpha");
   const repoB = path.join(scanDir, "beta");
   const markerFile = path.join(root, "term-cwd.txt");
-  const fakeTerm = path.join(root, "fake-term.sh");
+  const fakeTerm = path.join(root, process.platform === "win32" ? "fake-term.cmd" : "fake-term.sh");
 
   fs.mkdirSync(repoA, { recursive: true });
   fs.mkdirSync(repoB, { recursive: true });
   fs.mkdirSync(downloadsDir, { recursive: true });
-  fs.writeFileSync(fakeTerm, `#!/bin/sh\npwd > "${markerFile}"\n`, { mode: 0o755 });
+  if (process.platform === "win32") {
+    fs.writeFileSync(fakeTerm, `@echo off\r\ncd > "${markerFile}"\r\n`);
+  } else {
+    fs.writeFileSync(fakeTerm, `#!/bin/sh\npwd > "${markerFile}"\n`, { mode: 0o755 });
+  }
 
   const initGit = (dir) => {
     execFileSync("git", ["init", "-q"], { cwd: dir });
@@ -990,17 +1019,19 @@ test("HTTP /api/patches/* covers downloads, inspect, apply, conflict block, hist
     assert.equal(reApplyData.results[0].error, "already_applied");
     assert.equal(reApplyData.results[0].check.applied_source, "history");
 
-    // 6. POST /api/patches/make-all succeeds on alpha, rejects beta
-    const makeOk = await (
-      await fetch(`${relay.baseUrl}/api/patches/make-all`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
-        body: JSON.stringify({ repo_path: repoA }),
-      })
-    ).json();
-    assert.equal(makeOk.ok, true);
-    assert.equal(makeOk.passed, true);
-    assert.match(makeOk.stdout, /MAKE_ALL_OK/);
+    // 6. POST /api/patches/make-all succeeds on alpha (when make is installed), rejects beta
+    if (findExecutableInPath("make")) {
+      const makeOk = await (
+        await fetch(`${relay.baseUrl}/api/patches/make-all`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
+          body: JSON.stringify({ repo_path: repoA }),
+        })
+      ).json();
+      assert.equal(makeOk.ok, true);
+      assert.equal(makeOk.passed, true);
+      assert.match(makeOk.stdout, /MAKE_ALL_OK/);
+    }
 
     const makeNoRes = await fetch(`${relay.baseUrl}/api/patches/make-all`, {
       method: "POST",
@@ -1195,9 +1226,330 @@ test("Direct execution of src/relay/index.mjs boots with GEMINI_WATCH_STATE_DIR 
 
     child.kill("SIGTERM");
     const exitCode = await new Promise((resolve) => child.once("exit", resolve));
-    assert.equal(exitCode, 0);
+    if (process.platform !== "win32") {
+      assert.equal(exitCode, 0);
+    }
   } finally {
     if (child.exitCode === null) child.kill("SIGKILL");
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+
+test("Cross-platform config helpers: Windows paths, stateDir per OS, and findExecutableInPath", () => {
+  assert.equal(
+    expandHomePath("~\\repo\\demo", "C:\\Users\\Alice", {
+      platform: "win32",
+      homeDir: "C:\\Users\\Alice",
+    }),
+    "C:\\Users\\Alice\\repo\\demo",
+  );
+  assert.equal(
+    isInsideRoot("c:\\Users\\Alice\\Repo\\sub", "C:\\Users\\Alice\\Repo", { platform: "win32" }),
+    true,
+  );
+  assert.equal(
+    isInsideRoot("\\\\?\\C:\\Users\\Alice\\Repo\\sub", "C:\\Users\\Alice\\Repo", {
+      platform: "win32",
+    }),
+    true,
+  );
+  assert.equal(
+    isInsideRoot("D:\\Other\\Repo", "C:\\Users\\Alice\\Repo", { platform: "win32" }),
+    false,
+  );
+  assert.deepEqual(
+    parseAllowedRoots("C:\\work\\a;D:\\work\\b,c:\\work\\a", "C:\\Users\\Alice", {
+      platform: "win32",
+      homeDir: "C:\\Users\\Alice",
+    }),
+    ["C:\\work\\a", "D:\\work\\b"],
+  );
+  assert.equal(
+    shortenHomePath("c:\\users\\alice\\repo\\demo", {
+      platform: "win32",
+      homeDir: "C:\\Users\\Alice",
+    }),
+    "~/repo/demo",
+  );
+  assert.equal(
+    shortenHomePath("C:\\sub", { platform: "win32", homeDir: "C:\\" }),
+    "~/sub",
+  );
+
+  assert.equal(
+    resolveStateDir(
+      { LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local", XDG_STATE_HOME: "/c/Users/Alice/.local/state" },
+      null,
+      { platform: "win32", homeDir: "C:\\Users\\Alice" },
+    ),
+    "C:\\Users\\Alice\\AppData\\Local\\gemini-watch",
+  );
+  assert.equal(
+    resolveStateDir({}, null, {
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      existsSync: () => false,
+    }),
+    "/Users/alice/Library/Application Support/gemini-watch",
+  );
+  assert.equal(
+    resolveStateDir({}, null, {
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      existsSync: (p) => p === "/Users/alice/.local/state/gemini-watch",
+    }),
+    "/Users/alice/.local/state/gemini-watch",
+  );
+  assert.equal(
+    resolveStateDir({}, null, { platform: "linux", homeDir: "/home/alice" }),
+    "/home/alice/.local/state/gemini-watch",
+  );
+
+  const fakeStat = (p) => {
+    if (p === "C:\\Program Files\\Tool\\pwsh") return { isFile: () => true };
+    if (p === "C:\\Program Files\\Tool\\pwsh.exe") return { isFile: () => true };
+    if (p === "C:\\Users\\Alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe") {
+      const err = new Error("EINVAL");
+      err.code = "EINVAL";
+      throw err;
+    }
+    const err = new Error("ENOENT");
+    err.code = "ENOENT";
+    throw err;
+  };
+  const fakeLstat = (p) => {
+    if (p === "C:\\Users\\Alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe") {
+      return { isDirectory: () => false };
+    }
+    const err = new Error("ENOENT");
+    err.code = "ENOENT";
+    throw err;
+  };
+  const winEnv = {
+    Path: '"C:\\Program Files\\Tool";C:\\Users\\Alice\\AppData\\Local\\Microsoft\\WindowsApps',
+    PATHEXT: ".EXE;.CMD",
+  };
+  assert.equal(
+    findExecutableInPath("pwsh", {
+      env: winEnv,
+      platform: "win32",
+      statSync: fakeStat,
+      lstatSync: fakeLstat,
+    }),
+    "C:\\Program Files\\Tool\\pwsh.exe",
+  );
+  assert.equal(
+    findExecutableInPath("wt.exe", {
+      env: winEnv,
+      platform: "win32",
+      statSync: fakeStat,
+      lstatSync: fakeLstat,
+    }),
+    "C:\\Users\\Alice\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe",
+  );
+});
+
+test("Cross-platform shell resolution, PowerShell EncodedCommand invocation, and terminal launch", () => {
+  const winPwsh = resolveExecShell({
+    platform: "win32",
+    env: {},
+    which: (cmd) => (cmd === "pwsh" ? "C:\\Program Files\\PowerShell\\7\\pwsh.exe" : null),
+  });
+  assert.equal(winPwsh.kind, "powershell");
+  assert.equal(winPwsh.label, "pwsh");
+
+  const winFallback = resolveExecShell({
+    platform: "win32",
+    env: {},
+    which: (cmd) => (cmd === "powershell.exe" ? "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" : null),
+  });
+  assert.equal(winFallback.kind, "powershell");
+  assert.equal(winFallback.label, "powershell.exe");
+
+  const winGitBash = resolveExecShell({
+    platform: "win32",
+    env: { EXEC_SHELL: "C:\\Program Files\\Git\\bin\\bash.exe" },
+    which: (cmd) => cmd,
+  });
+  assert.equal(winGitBash.kind, "posix");
+
+  const macZsh = resolveExecShell({
+    platform: "darwin",
+    env: { SHELL: "/bin/zsh" },
+    existsSync: (p) => p === "/bin/zsh",
+  });
+  assert.equal(macZsh.command, "/bin/zsh");
+  assert.equal(macZsh.label, "/bin/zsh -lc");
+
+  const inv = buildShellInvocation({
+    command: 'Write-Output "hello"',
+    cwd: "C:\\Users\\Alice\\my 'repo'",
+    env: { Path: "C:\\Windows\\System32" },
+    platform: "win32",
+    which: (cmd) => (cmd === "pwsh" ? "C:\\pwsh.exe" : null),
+  });
+  assert.equal(inv.args[3], "-EncodedCommand");
+  assert.equal(inv.options.env.__GW_CWD, "C:\\Users\\Alice\\my 'repo'");
+  assert.equal(inv.options.windowsHide, true);
+  const decoded = Buffer.from(inv.args[4], "base64").toString("utf16le");
+  assert.match(decoded, /Set-Location -LiteralPath \$__gwCwd -ErrorAction Stop/);
+  assert.match(decoded, /Remove-Item Env:__GW_CWD/);
+  assert.match(decoded, /Write-Output "hello"/);
+
+  const ps = buildPowerShellEncodedScript("Get-Location");
+  assert.equal(Buffer.from(ps.encoded, "base64").toString("utf16le"), ps.script);
+
+  const cmdTerm = resolveTerminalLaunch("C:\\Users\\Alice\\a & calc", {
+    platform: "win32",
+    env: {},
+    which: () => null,
+  });
+  assert.deepEqual(cmdTerm, {
+    terminal: "cmd.exe",
+    command: "cmd.exe",
+    args: ["/c", "start", "", "cmd.exe"],
+    windowsHide: true,
+  });
+});
+
+test("createRepoRegistry filters non-existent presets while keeping missing custom paths", () => {
+  const work = makeTempDir("gw-presets-");
+  const existingRepo = path.join(work, "real-repo");
+  const missingCustom = path.join(work, "missing-custom");
+  const cfgPath = path.join(work, "repo-packs.json");
+  fs.mkdirSync(existingRepo, { recursive: true });
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({ custom_paths: [{ path: missingCustom, added_at: new Date().toISOString() }] }),
+  );
+  try {
+    const registry = createRepoRegistry({
+      configPath: cfgPath,
+      defaultCwd: work,
+      allowedRoots: [work],
+      scanRoots: [],
+      presets: [
+        { group: "repo", name: "real-repo", path: existingRepo },
+        { group: "repo", name: "ghost-preset", path: path.join(work, "does-not-exist") },
+      ],
+    });
+    const listing = registry.listAvailableRepos();
+    assert.ok(listing.items.some((i) => i.name === "real-repo" && i.preset === true));
+    assert.ok(!listing.items.some((i) => i.name === "ghost-preset"));
+    assert.ok(listing.items.some((i) => i.name === "missing-custom" && i.custom === true && !i.exists));
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("inspectPatchForRepo and applyPatchToRepo handle CRLF working trees with LF patches", async () => {
+  const work = makeTempDir("gw-crlf-");
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: work });
+    execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: work });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: work });
+    execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: work });
+    fs.writeFileSync(path.join(work, "hello.txt"), "one\r\ntwo\r\nthree\r\n");
+    execFileSync("git", ["add", "-A"], { cwd: work });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: work });
+
+    const lfPatch = [
+      "diff --git a/hello.txt b/hello.txt",
+      "--- a/hello.txt",
+      "+++ b/hello.txt",
+      "@@ -1,3 +1,3 @@",
+      " one",
+      "-two",
+      "+TWO",
+      " three",
+      "",
+    ].join("\n");
+
+    const check = await inspectPatchForRepo({ repoDir: work, content: lfPatch });
+    assert.equal(check.ok, true);
+    assert.equal(check.can_apply, true);
+    assert.equal(check.line_ending_mode, "crlf");
+    assert.equal("effective_content" in check, false);
+
+    const applied = await applyPatchToRepo({ repoDir: work, content: lfPatch, precheck: check });
+    assert.equal(applied.ok, true);
+    assert.equal(fs.readFileSync(path.join(work, "hello.txt"), "utf8"), "one\r\nTWO\r\nthree\r\n");
+
+    const recheck = await inspectPatchForRepo({ repoDir: work, content: lfPatch });
+    assert.equal(recheck.ok, false);
+    assert.equal(recheck.status, "already_applied");
+    assert.equal(recheck.applied_source, "reverse");
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("scripts/install.mjs renders valid Linux systemd, macOS launchd, and Windows Task Scheduler configs", () => {
+  assert.deepEqual(parseCliArgs(["--dry-run", "--migrate", "--no-build"]), {
+    dryRun: true,
+    uninstall: false,
+    migrate: true,
+    noBuild: true,
+    help: false,
+  });
+  assert.equal(escapeSystemdValue('/opt/my "node"/100%'), '"/opt/my \\"node\\"/100%%"');
+  assert.equal(escapeXml('a & b <c> "d" \'e\''), "a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;");
+
+  const unit = renderSystemdUnit({
+    nodePath: "/home/dev/.nvm/versions/node/v20/bin/node",
+    repoRoot: "/home/dev/my repo/gemini-watch",
+    port: 8710,
+    execEnabled: "1",
+    execShell: "/bin/zsh",
+    stateDir: "/home/dev/.state/gw",
+    envPath: "/usr/bin:/bin",
+  });
+  assert.match(unit, /WorkingDirectory=\/home\/dev\/my repo\/gemini-watch\n/);
+  assert.match(unit, /ExecStart="\/home\/dev\/\.nvm\/versions\/node\/v20\/bin\/node" "\/home\/dev\/my repo\/gemini-watch\/src\/relay\/index\.mjs"/);
+  assert.match(unit, /Environment="EXEC_SHELL=\/bin\/zsh"/);
+  assert.match(unit, /Environment="GEMINI_WATCH_STATE_DIR=\/home\/dev\/\.state\/gw"/);
+
+  const plist = renderLaunchdPlist({
+    nodePath: "/opt/homebrew/bin/node",
+    repoRoot: "/Users/alice/repo/gemini-watch",
+    stateDir: "/Users/alice/Library/Application Support/gemini-watch",
+    homeDir: "/Users/alice",
+    port: 8710,
+    execEnabled: "1",
+    shell: "/bin/zsh",
+  });
+  assert.match(plist, /<string>local\.gemini-watch\.relay<\/string>/);
+  assert.match(plist, /\/opt\/homebrew\/bin/);
+  assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/);
+  assert.match(plist, /<key>ThrottleInterval<\/key>\s*<integer>2<\/integer>/);
+
+  const sup = renderWindowsSupervisorScript({
+    nodePath: "C:\\Program Files\\nodejs\\node.exe",
+    relayEntry: "C:\\Users\\Alice\\repo\\gemini-watch\\src\\relay\\index.mjs",
+    stateDir: "C:\\Users\\Alice\\AppData\\Local\\gemini-watch",
+    port: 8710,
+    execEnabled: "1",
+    execShell: "",
+  });
+  assert.match(sup, /supervisor\.pid/);
+  assert.match(sup, /windowsHide:\s*true/);
+  assert.match(sup, /fs\.closeSync\(logFd\)/);
+
+  const xml = renderWindowsTaskXml({
+    nodePath: "C:\\Program Files\\nodejs\\node.exe",
+    supervisorPath: "C:\\Users\\Alice\\AppData\\Local\\gemini-watch\\relay-supervisor.mjs",
+    repoRoot: "C:\\Users\\Alice\\repo\\gemini-watch",
+    userId: "S-1-5-21-12345-67890",
+  });
+  assert.match(xml, /<DisallowStartIfOnBatteries>false<\/DisallowStartIfOnBatteries>/);
+  assert.match(xml, /<StopIfGoingOnBatteries>false<\/StopIfGoingOnBatteries>/);
+  assert.match(xml, /<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/);
+  assert.match(xml, /<UserId>S-1-5-21-12345-67890<\/UserId>/);
+  assert.match(xml, /conhost\.exe/);
+  assert.match(xml, /--headless &quot;C:\\Program Files\\nodejs\\node\.exe&quot;/);
+
+  const bomBuf = encodeUtf16LeWithBom(xml);
+  assert.equal(bomBuf[0], 0xff);
+  assert.equal(bomBuf[1], 0xfe);
 });

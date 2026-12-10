@@ -11,7 +11,32 @@ export const DEFAULT_PORT = 8710;
 export const MAX_ID_BYTES = 512;
 export const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_DIAG_MAX_DETAIL_CHARS = 2000;
-export const PACK_DEFAULT_SCAN_ROOTS = ["~/repo", "~/kworkspace/src/wps.cn/drive"];
+export const PACK_DEFAULT_SCAN_ROOTS = [
+  "~/repo",
+  "~/repos",
+  "~/projects",
+  "~/code",
+  "~/kworkspace/src/wps.cn/drive",
+];
+
+function pathModFor(platform = process.platform) {
+  return platform === "win32" ? path.win32 : path.posix;
+}
+
+export function stripWindowsExtendedPrefix(targetPath) {
+  const str = String(targetPath ?? "");
+  if (str.startsWith("\\\\?\\UNC\\") || str.startsWith("\\\\?\\unc\\")) {
+    return `\\\\${str.slice(8)}`;
+  }
+  if (str.startsWith("\\\\?\\")) {
+    return str.slice(4);
+  }
+  return str;
+}
+
+export function isDriveRelativeWindowsPath(targetPath) {
+  return /^[a-zA-Z]:(?![\\/])/.test(String(targetPath ?? ""));
+}
 
 export function stripMatchingQuotes(value) {
   const str = String(value ?? "");
@@ -25,45 +50,83 @@ export function stripMatchingQuotes(value) {
   return str;
 }
 
-export function expandHomePath(rawPath, baseDir = os.homedir()) {
+export function expandHomePath(
+  rawPath,
+  baseDir = os.homedir(),
+  { platform = process.platform, homeDir = os.homedir() } = {},
+) {
+  const p = pathModFor(platform);
   const unquoted = stripMatchingQuotes(String(rawPath ?? "").trim());
-  if (!unquoted || unquoted === "~") return os.homedir();
-  if (unquoted.startsWith("~/")) return path.resolve(os.homedir(), unquoted.slice(2));
-  return path.isAbsolute(unquoted) ? path.resolve(unquoted) : path.resolve(baseDir, unquoted);
-}
-
-export function realpathOrResolved(targetPath) {
-  try {
-    return fs.realpathSync(targetPath);
-  } catch {
-    return path.resolve(targetPath);
+  if (!unquoted || unquoted === "~") return p.resolve(homeDir);
+  if (unquoted.startsWith("~/") || unquoted.startsWith("~\\")) {
+    return p.resolve(homeDir, unquoted.slice(2));
   }
+  const normalized = platform === "win32" ? stripWindowsExtendedPrefix(unquoted) : unquoted;
+  return p.isAbsolute(normalized) ? p.resolve(normalized) : p.resolve(baseDir, normalized);
 }
 
-export function parseAllowedRoots(rawEnv, defaultRoot) {
-  const parsedEntries =
-    typeof rawEnv === "string" && rawEnv.trim()
-      ? rawEnv
-          .split(/[:,]/)
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
+export function realpathOrResolved(targetPath, { platform = process.platform } = {}) {
+  const p = pathModFor(platform);
+  const cleaned = platform === "win32" ? stripWindowsExtendedPrefix(targetPath) : String(targetPath ?? "");
+  if (platform === process.platform) {
+    try {
+      const real = fs.realpathSync(cleaned);
+      return platform === "win32" ? stripWindowsExtendedPrefix(real) : real;
+    } catch {
+      return p.resolve(cleaned);
+    }
+  }
+  return p.resolve(cleaned);
+}
+
+export function pathKey(targetPath, platform = process.platform) {
+  const p = pathModFor(platform);
+  const cleaned =
+    platform === "win32" ? stripWindowsExtendedPrefix(String(targetPath ?? "")) : String(targetPath ?? "");
+  const resolved = p.resolve(cleaned);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function parsePathListEnv(rawEnv, fallbackList = [], { platform = process.platform } = {}) {
+  if (typeof rawEnv === "string" && rawEnv.trim()) {
+    const sepRe = platform === "win32" ? /[;,]/ : /[:,]/;
+    return rawEnv
+      .split(sepRe)
+      .map((s) => stripMatchingQuotes(s.trim()))
+      .filter(Boolean);
+  }
+  return [...fallbackList];
+}
+
+export function parseAllowedRoots(
+  rawEnv,
+  defaultRoot,
+  { platform = process.platform, homeDir = os.homedir() } = {},
+) {
+  const parsedEntries = parsePathListEnv(rawEnv, [], { platform });
   const entries = parsedEntries.length > 0 ? parsedEntries : [defaultRoot];
   const seen = new Set();
   const roots = [];
   for (const entry of entries) {
-    const resolved = realpathOrResolved(expandHomePath(entry, defaultRoot));
-    if (!seen.has(resolved)) {
-      seen.add(resolved);
+    const resolved = realpathOrResolved(
+      expandHomePath(entry, defaultRoot, { platform, homeDir }),
+      { platform },
+    );
+    const key = pathKey(resolved, platform);
+    if (!seen.has(key)) {
+      seen.add(key);
       roots.push(resolved);
     }
   }
   return roots;
 }
 
-export function isInsideRoot(targetReal, rootReal) {
-  const rel = path.relative(rootReal, targetReal);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+export function isInsideRoot(targetReal, rootReal, { platform = process.platform } = {}) {
+  const p = pathModFor(platform);
+  const normTarget = pathKey(targetReal, platform);
+  const normRoot = pathKey(rootReal, platform);
+  const rel = p.relative(normRoot, normTarget);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel));
 }
 
 export function clampInt(value, min, max, fallback) {
@@ -73,12 +136,21 @@ export function clampInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
-export function shortenHomePath(absPath) {
-  const home = os.homedir();
-  const resolved = path.resolve(absPath);
-  if (resolved === home) return "~";
-  if (resolved.startsWith(`${home}${path.sep}`)) {
-    return `~/${resolved.slice(home.length + 1).replace(/\\/g, "/")}`;
+export function shortenHomePath(
+  absPath,
+  { homeDir = os.homedir(), platform = process.platform } = {},
+) {
+  const p = pathModFor(platform);
+  const cleanHome = p.resolve(platform === "win32" ? stripWindowsExtendedPrefix(homeDir) : homeDir);
+  const resolved = p.resolve(platform === "win32" ? stripWindowsExtendedPrefix(absPath) : absPath);
+  const homeCompare = platform === "win32" ? cleanHome.toLowerCase() : cleanHome;
+  const resolvedCompare = platform === "win32" ? resolved.toLowerCase() : resolved;
+
+  if (resolvedCompare === homeCompare) return "~";
+  const prefix = homeCompare.endsWith(p.sep) ? homeCompare : `${homeCompare}${p.sep}`;
+  if (resolvedCompare.startsWith(prefix)) {
+    const tail = resolved.slice(prefix.length).replace(/\\/g, "/");
+    return tail ? `~/${tail}` : "~";
   }
   return resolved;
 }
@@ -103,16 +175,22 @@ export function errorCode(err) {
   return String(err.code || err.message || err).slice(0, 120);
 }
 
-export function resolveDirInsideRoots(rawCwd, { defaultCwd, allowedRoots }) {
+export function resolveDirInsideRoots(
+  rawCwd,
+  { defaultCwd, allowedRoots, platform = process.platform },
+) {
   let candidate;
   if (typeof rawCwd === "string" && rawCwd.trim() !== "") {
     const unquoted = stripMatchingQuotes(rawCwd.trim());
     if (!unquoted.trim()) {
       return { ok: false, status: 400, error: "bad_cwd", cwd: rawCwd };
     }
-    candidate = expandHomePath(unquoted, defaultCwd);
+    if (platform === "win32" && isDriveRelativeWindowsPath(unquoted)) {
+      return { ok: false, status: 400, error: "bad_cwd", cwd: rawCwd };
+    }
+    candidate = expandHomePath(unquoted, defaultCwd, { platform });
   } else {
-    candidate = path.resolve(defaultCwd);
+    candidate = pathModFor(platform).resolve(defaultCwd);
   }
 
   let realCwd;
@@ -120,13 +198,13 @@ export function resolveDirInsideRoots(rawCwd, { defaultCwd, allowedRoots }) {
     if (!fs.statSync(candidate).isDirectory()) {
       return { ok: false, status: 400, error: "bad_cwd", cwd: candidate };
     }
-    realCwd = fs.realpathSync(candidate);
+    realCwd = realpathOrResolved(candidate, { platform });
   } catch {
     return { ok: false, status: 400, error: "bad_cwd", cwd: candidate };
   }
 
-  const realRoots = allowedRoots.map((root) => realpathOrResolved(root));
-  if (!realRoots.some((rootReal) => isInsideRoot(realCwd, rootReal))) {
+  const realRoots = allowedRoots.map((root) => realpathOrResolved(root, { platform }));
+  if (!realRoots.some((rootReal) => isInsideRoot(realCwd, rootReal, { platform }))) {
     return {
       ok: false,
       status: 403,
@@ -138,61 +216,170 @@ export function resolveDirInsideRoots(rawCwd, { defaultCwd, allowedRoots }) {
   return { ok: true, cwd: realCwd };
 }
 
-export function resolveStateDir(env = process.env, explicitDir = null) {
+export function resolveStateDir(
+  env = process.env,
+  explicitDir = null,
+  { platform = process.platform, homeDir = os.homedir(), existsSync = fs.existsSync } = {},
+) {
+  const p = pathModFor(platform);
   if (typeof explicitDir === "string" && explicitDir.trim()) {
-    return expandHomePath(explicitDir.trim());
+    return expandHomePath(explicitDir.trim(), homeDir, { platform, homeDir });
   }
   if (typeof env?.GEMINI_WATCH_STATE_DIR === "string" && env.GEMINI_WATCH_STATE_DIR.trim()) {
-    return expandHomePath(env.GEMINI_WATCH_STATE_DIR.trim());
+    return expandHomePath(env.GEMINI_WATCH_STATE_DIR.trim(), homeDir, { platform, homeDir });
   }
   if (typeof env?.XDG_STATE_HOME === "string" && env.XDG_STATE_HOME.trim()) {
-    return path.join(expandHomePath(env.XDG_STATE_HOME.trim()), "gemini-watch");
+    const xdgRaw = env.XDG_STATE_HOME.trim();
+    // Ignore MSYS/Git Bash POSIX-style XDG_STATE_HOME (e.g. /c/Users/...) on Windows
+    const isMsysPosixPath = platform === "win32" && xdgRaw.startsWith("/") && !xdgRaw.startsWith("//");
+    if (!isMsysPosixPath) {
+      return p.join(expandHomePath(xdgRaw, homeDir, { platform, homeDir }), "gemini-watch");
+    }
   }
-  return path.join(os.homedir(), ".local", "state", "gemini-watch");
+  if (platform === "win32") {
+    const localAppData =
+      (typeof env?.LOCALAPPDATA === "string" && env.LOCALAPPDATA.trim()) ||
+      p.join(homeDir, "AppData", "Local");
+    return p.join(expandHomePath(localAppData, homeDir, { platform, homeDir }), "gemini-watch");
+  }
+  if (platform === "darwin") {
+    const nativeDir = p.join(homeDir, "Library", "Application Support", "gemini-watch");
+    const legacyDir = p.join(homeDir, ".local", "state", "gemini-watch");
+    if (!existsSync(nativeDir) && existsSync(legacyDir)) {
+      return legacyDir;
+    }
+    return nativeDir;
+  }
+  return p.join(homeDir, ".local", "state", "gemini-watch");
 }
 
-export function parsePathListEnv(rawEnv, fallbackList) {
-  if (typeof rawEnv === "string" && rawEnv.trim()) {
-    return rawEnv
-      .split(/[:,]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+export function getEnvValueCaseInsensitive(env, key, platform = process.platform) {
+  if (!env || typeof env !== "object") return undefined;
+  if (Object.prototype.hasOwnProperty.call(env, key) && env[key] !== undefined) {
+    return env[key];
   }
-  return [...fallbackList];
+  if (platform !== "win32") return undefined;
+  const target = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && v !== undefined) return v;
+  }
+  return undefined;
+}
+
+export function findExecutableInPath(
+  cmd,
+  {
+    env = process.env,
+    platform = process.platform,
+    statSync = fs.statSync,
+    lstatSync = fs.lstatSync,
+    accessSync = fs.accessSync,
+  } = {},
+) {
+  if (!cmd || typeof cmd !== "string") return null;
+  const trimmed = stripMatchingQuotes(cmd.trim());
+  if (!trimmed) return null;
+
+  const p = pathModFor(platform);
+  const isWin = platform === "win32";
+  const pathDelimiter = isWin ? ";" : ":";
+  const pathextRaw = isWin
+    ? String(getEnvValueCaseInsensitive(env, "PATHEXT", platform) || ".COM;.EXE;.BAT;.CMD")
+    : "";
+  const pathextList = isWin
+    ? pathextRaw
+        .split(";")
+        .map((ext) => ext.trim().toLowerCase())
+        .filter((ext) => ext.startsWith("."))
+    : [];
+
+  const canExecuteFile = (candidate) => {
+    try {
+      const st = statSync(candidate);
+      if (st.isFile()) {
+        if (!isWin) accessSync(candidate, fs.constants.X_OK);
+        return true;
+      }
+      return false;
+    } catch (err) {
+      // Windows MSIX App Execution Alias (e.g. wt.exe in WindowsApps) may throw EINVAL/EACCES on statSync
+      if (isWin && (err?.code === "EINVAL" || err?.code === "EACCES")) {
+        try {
+          const lst = lstatSync(candidate);
+          return !lst.isDirectory();
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+  };
+
+  const tryWithExtensions = (basePath) => {
+    if (!isWin) return canExecuteFile(basePath) ? basePath : null;
+    const lower = basePath.toLowerCase();
+    const hasKnownExt = pathextList.some((ext) => lower.endsWith(ext));
+    if (hasKnownExt) return canExecuteFile(basePath) ? basePath : null;
+    for (const ext of pathextList) {
+      const withExt = `${basePath}${ext}`;
+      if (canExecuteFile(withExt)) return withExt;
+    }
+    return null;
+  };
+
+  const isPathLike = trimmed.includes("/") || trimmed.includes("\\");
+  if (isPathLike) {
+    return tryWithExtensions(trimmed);
+  }
+
+  const envPath = String(getEnvValueCaseInsensitive(env, "PATH", platform) || "");
+  for (const rawDir of envPath.split(pathDelimiter)) {
+    const dir = stripMatchingQuotes(rawDir.trim());
+    if (!dir) continue;
+    const candidate = p.join(dir, trimmed);
+    const matched = tryWithExtensions(candidate);
+    if (matched) return matched;
+  }
+  return null;
 }
 
 export function loadConfig(options = {}) {
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
   const host = options.host ?? DEFAULT_HOST;
   const port =
     options.port !== undefined && options.port !== null
       ? Number(options.port)
       : Number(env.PORT ?? DEFAULT_PORT);
-  const stateDir = resolveStateDir(env, options.stateDir ?? null);
+  const stateDir = resolveStateDir(env, options.stateDir ?? null, { platform });
   const repoRoot = options.repoRoot ? path.resolve(options.repoRoot) : REPO_ROOT;
   const modulesDir = options.modulesDir ? path.resolve(options.modulesDir) : DEFAULT_MODULES_DIR;
   const userscriptPath =
     typeof options.userscriptPath === "string" && options.userscriptPath.trim()
-      ? expandHomePath(options.userscriptPath.trim())
+      ? expandHomePath(options.userscriptPath.trim(), os.homedir(), { platform })
       : typeof env.GEMINI_USERSCRIPT_PATH === "string" && env.GEMINI_USERSCRIPT_PATH.trim()
-        ? expandHomePath(env.GEMINI_USERSCRIPT_PATH.trim())
+        ? expandHomePath(env.GEMINI_USERSCRIPT_PATH.trim(), os.homedir(), { platform })
         : path.join(repoRoot, "dist", "gemini-watch.user.js");
 
   const defaultCwd = expandHomePath(
     (typeof options.execCwd === "string" ? options.execCwd : env.EXEC_CWD)?.trim() || os.homedir(),
     os.homedir(),
+    { platform },
   );
   const packAllowedRoots = parseAllowedRoots(
     options.packAllowedRoots ?? env.PACK_ALLOWED_ROOTS ?? env.EXEC_ALLOWED_ROOTS,
     defaultCwd,
+    { platform },
   );
   const packScanRoots = parsePathListEnv(
     options.packScanRoots ?? env.PACK_SCAN_ROOTS,
     PACK_DEFAULT_SCAN_ROOTS,
+    { platform },
   );
 
   return {
     env,
+    platform,
     host,
     port,
     repoRoot,
@@ -203,6 +390,9 @@ export function loadConfig(options = {}) {
     packAllowedRoots,
     packScanRoots,
     tokenPath: path.join(stateDir, "token"),
+    pidPath: path.join(stateDir, "relay.pid"),
+    supervisorPidPath: path.join(stateDir, "supervisor.pid"),
+    logPath: path.join(stateDir, "relay.log"),
     repliesJsonlPath: path.join(stateDir, "replies.jsonl"),
     diagJsonlPath: path.join(stateDir, "diag.jsonl"),
     execJsonlPath: path.join(stateDir, "exec.jsonl"),

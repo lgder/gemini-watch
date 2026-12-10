@@ -4,10 +4,17 @@
   "private": true,
   "type": "module",
   "description": "Modular Gemini Web userscript and local Node relay",
+  "engines": {
+    "node": ">=18.17.0"
+  },
   "scripts": {
+    "all": "npm run lint && npm run build && npm test",
     "build": "node scripts/build-userscript.mjs",
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "install-service": "node scripts/install.mjs",
+    "uninstall-service": "node scripts/install.mjs --uninstall",
     "start": "node src/relay/index.mjs",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/relay.test.mjs test/gemini-watch.test.mjs",
     "lint": "node scripts/lint.mjs"
   },
   "devDependencies": {

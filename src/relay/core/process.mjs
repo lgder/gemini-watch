@@ -1,8 +1,16 @@
+import fs from "node:fs";
+import path from "node:path";
 import { spawn } from "node:child_process";
-import { errorCode } from "./config.mjs";
+import {
+  errorCode,
+  findExecutableInPath,
+  getEnvValueCaseInsensitive,
+  stripMatchingQuotes,
+} from "./config.mjs";
 
 export const DEFAULT_GIT_TIMEOUT_MS = 30000;
 export const DEFAULT_GIT_MAX_BYTES = 90 * 1024 * 1024;
+const POST_TIMEOUT_KILL_GRACE_MS = 3000;
 
 export function decodeUtf8BufferSafe(buf, trimIncompleteTail = false) {
   if (!buf || buf.length === 0) return "";
@@ -29,10 +37,220 @@ export function decodeUtf8BufferSafe(buf, trimIncompleteTail = false) {
   return buf.subarray(0, end).toString("utf8");
 }
 
+function classifyShellKind(shellCommand) {
+  const base = path.basename(String(shellCommand ?? "")).toLowerCase();
+  if (base === "pwsh" || base === "pwsh.exe" || base === "powershell" || base === "powershell.exe") {
+    return "powershell";
+  }
+  if (base === "cmd" || base === "cmd.exe") {
+    return "cmd";
+  }
+  return "posix";
+}
+
+export function resolveExecShell({
+  platform = process.platform,
+  env = process.env,
+  which = null,
+  existsSync = fs.existsSync,
+} = {}) {
+  const whichFn = which ?? ((cmd) => findExecutableInPath(cmd, { env, platform }));
+  const explicitRaw = typeof env?.EXEC_SHELL === "string" ? stripMatchingQuotes(env.EXEC_SHELL.trim()) : "";
+  if (explicitRaw) {
+    const resolved = whichFn(explicitRaw) || explicitRaw;
+    const kind = classifyShellKind(resolved);
+    const base = path.basename(resolved);
+    const label =
+      kind === "powershell"
+        ? base
+        : kind === "cmd"
+          ? `${base} /c`
+          : `${resolved} -lc`;
+    return { command: resolved, kind, label };
+  }
+
+  if (platform === "win32") {
+    const pwsh = whichFn("pwsh");
+    if (pwsh) {
+      return { command: pwsh, kind: "powershell", label: "pwsh" };
+    }
+    const ps = whichFn("powershell.exe") || "powershell.exe";
+    return { command: ps, kind: "powershell", label: "powershell.exe" };
+  }
+
+  if (platform === "darwin") {
+    const loginShell = typeof env?.SHELL === "string" ? env.SHELL.trim() : "";
+    const loginBase = path.basename(loginShell).toLowerCase();
+    if (loginShell && (loginBase === "zsh" || loginBase === "bash") && existsSync(loginShell)) {
+      return { command: loginShell, kind: "posix", label: `${loginShell} -lc` };
+    }
+    if (existsSync("/bin/zsh")) {
+      return { command: "/bin/zsh", kind: "posix", label: "/bin/zsh -lc" };
+    }
+    return { command: "/bin/bash", kind: "posix", label: "/bin/bash -lc" };
+  }
+
+  return { command: "/bin/bash", kind: "posix", label: "/bin/bash -lc" };
+}
+
+export function buildPowerShellEncodedScript(command) {
+  const lines = [
+    "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}",
+    "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "if ($env:__GW_CWD) {",
+    "  $__gwCwd = $env:__GW_CWD",
+    "  Remove-Item Env:__GW_CWD -ErrorAction SilentlyContinue",
+    "  Set-Location -LiteralPath $__gwCwd -ErrorAction Stop",
+    "  Remove-Variable __gwCwd -ErrorAction SilentlyContinue",
+    "}",
+    "$global:LASTEXITCODE = 0",
+    String(command ?? ""),
+    "if (-not $?) {",
+    "  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "  exit 1",
+    "}",
+    "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "exit 0",
+  ];
+  const script = lines.join("\n");
+  return {
+    script,
+    encoded: Buffer.from(script, "utf16le").toString("base64"),
+  };
+}
+
+export function buildShellInvocation({ command, cwd, env = process.env, platform = process.platform, which = null, existsSync = fs.existsSync }) {
+  const shell = resolveExecShell({ platform, env, which, existsSync });
+  const spawnEnv = { ...env };
+  const isWin = platform === "win32";
+
+  if (shell.kind === "powershell") {
+    if (typeof cwd === "string" && cwd.length > 0) {
+      spawnEnv.__GW_CWD = cwd;
+    } else {
+      delete spawnEnv.__GW_CWD;
+    }
+    if (isWin) {
+      if (!getEnvValueCaseInsensitive(spawnEnv, "PYTHONUTF8", platform)) spawnEnv.PYTHONUTF8 = "1";
+      if (!getEnvValueCaseInsensitive(spawnEnv, "PYTHONIOENCODING", platform)) {
+        spawnEnv.PYTHONIOENCODING = "utf-8";
+      }
+    }
+    const { encoded } = buildPowerShellEncodedScript(command);
+    return {
+      shell,
+      command: shell.command,
+      args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+      options: {
+        cwd,
+        env: spawnEnv,
+        detached: !isWin,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    };
+  }
+
+  if (shell.kind === "cmd") {
+    if (isWin) {
+      if (!getEnvValueCaseInsensitive(spawnEnv, "PYTHONUTF8", platform)) spawnEnv.PYTHONUTF8 = "1";
+      if (!getEnvValueCaseInsensitive(spawnEnv, "PYTHONIOENCODING", platform)) {
+        spawnEnv.PYTHONIOENCODING = "utf-8";
+      }
+    }
+    return {
+      shell,
+      command: shell.command,
+      args: ["/d", "/s", "/c", `"${String(command ?? "")}"`],
+      options: {
+        cwd,
+        env: spawnEnv,
+        detached: false,
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    };
+  }
+
+  // POSIX shell (bash / zsh / Git Bash)
+  if (isWin) {
+    spawnEnv.CHERE_INVOKING = "1";
+    if (!getEnvValueCaseInsensitive(spawnEnv, "PYTHONUTF8", platform)) spawnEnv.PYTHONUTF8 = "1";
+    if (!getEnvValueCaseInsensitive(spawnEnv, "PYTHONIOENCODING", platform)) {
+      spawnEnv.PYTHONIOENCODING = "utf-8";
+    }
+  }
+  const normalizedCwd =
+    typeof cwd === "string" && cwd.length > 0
+      ? isWin
+        ? cwd.replace(/\\/g, "/")
+        : cwd
+      : "";
+  const effectiveScript = normalizedCwd
+    ? `cd -- '${normalizedCwd.replace(/'/g, "'\\''")}' || exit $?\n${command}`
+    : command;
+
+  return {
+    shell,
+    command: shell.command,
+    args: ["-lc", effectiveScript],
+    options: {
+      cwd,
+      env: spawnEnv,
+      detached: !isWin,
+      windowsHide: isWin,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  };
+}
+
+export function killProcessTree(child, { platform = process.platform, env = process.env } = {}) {
+  if (!child || !child.pid) return;
+  if (platform === "win32") {
+    if (child.exitCode !== null) return;
+    const sysRoot = getEnvValueCaseInsensitive(env, "SystemRoot", platform);
+    const taskkill = sysRoot
+      ? path.win32.join(sysRoot, "System32", "taskkill.exe")
+      : "taskkill";
+    try {
+      const killer = spawn(taskkill, ["/pid", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.on("error", () => {
+        try {
+          child.kill();
+        } catch {
+          /* already exited */
+        }
+      });
+    } catch {
+      try {
+        child.kill();
+      } catch {
+        /* already exited */
+      }
+    }
+    return;
+  }
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    if (child.exitCode !== null) return;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      /* already exited */
+    }
+  }
+}
+
 /**
- * 跑一条 bash -lc 命令：
- * - `detached` 让子进程成为新进程组，超时时杀整组，避免留下孙子进程；
- * - 若提供 cwd，在 login shell 加载 profile 后显式 `cd -- <cwd>` 防止 profile 改写工作目录；
+ * 跨平台执行 Shell 命令：
+ * - Linux 默认 `/bin/bash -lc`，macOS 默认登录 Shell（zsh/bash），Windows 默认 PowerShell（pwsh -> powershell.exe），
+ *   均可通过 `EXEC_SHELL` 环境变量覆盖；
+ * - POSIX 用 `detached` + 负 PID 杀整组，Windows 用 `taskkill /T /F` + 超时兜底防止孙进程锁死；
  * - stdout/stderr 各自最多 maxOutputBytes，超出截断并标记 truncated；
  * - 只返回结构化结果，不抛异常。
  */
@@ -42,6 +260,7 @@ export function runShellCommand({
   timeoutMs = 90000,
   maxOutputBytes = 128 * 1024,
   env = process.env,
+  platform = process.platform,
 }) {
   return new Promise((resolve) => {
     const startedMs = Date.now();
@@ -53,6 +272,7 @@ export function runShellCommand({
     let stderrTruncated = false;
     let timedOut = false;
     let settled = false;
+    let hardKillTimer = null;
 
     const result = (extra) => ({
       duration_ms: Date.now() - startedMs,
@@ -67,22 +287,15 @@ export function runShellCommand({
     const finish = (extra) => {
       if (settled) return;
       settled = true;
+      if (hardKillTimer) clearTimeout(hardKillTimer);
       resolve(result(extra));
     };
 
-    const effectiveScript =
-      typeof cwd === "string" && cwd.length > 0
-        ? `cd -- '${cwd.replace(/'/g, "'\\''")}' || exit $?\n${command}`
-        : command;
+    const inv = buildShellInvocation({ command, cwd, env, platform });
 
     let child;
     try {
-      child = spawn("/bin/bash", ["-lc", effectiveScript], {
-        cwd,
-        env,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      child = spawn(inv.command, inv.args, inv.options);
     } catch (err) {
       finish({ ok: false, error: "spawn_failed", detail: errorCode(err) });
       return;
@@ -112,15 +325,17 @@ export function runShellCommand({
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
+      killProcessTree(child, { platform, env });
+      hardKillTimer = setTimeout(() => {
         try {
-          child.kill("SIGKILL");
+          child.stdout?.destroy();
+          child.stderr?.destroy();
         } catch {
-          /* 已退出 */
+          /* ignore */
         }
-      }
+        finish({ ok: true, exit_code: null, signal: "SIGKILL" });
+      }, POST_TIMEOUT_KILL_GRACE_MS);
+      hardKillTimer.unref?.();
     }, timeoutMs);
     timer.unref?.();
 
@@ -143,6 +358,7 @@ export function runGitBuffer(
     timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
     maxBytes = DEFAULT_GIT_MAX_BYTES,
     env = process.env,
+    platform = process.platform,
   } = {},
 ) {
   return new Promise((resolve) => {
@@ -159,11 +375,13 @@ export function runGitBuffer(
       resolve(res);
     };
 
+    const isWin = platform === "win32";
     let child;
     try {
       child = spawn("git", args, {
         cwd,
         env: { ...env, GIT_TERMINAL_PROMPT: "0" },
+        windowsHide: isWin,
         stdio: [input !== null ? "pipe" : "ignore", "pipe", "pipe"],
       });
     } catch (err) {
@@ -172,11 +390,7 @@ export function runGitBuffer(
     }
 
     const timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        /* ignore */
-      }
+      killProcessTree(child, { platform, env });
       finish({ ok: false, error: "git_timeout" });
     }, timeoutMs);
     timer.unref?.();
@@ -185,11 +399,7 @@ export function runGitBuffer(
       stdoutLen += chunk.length;
       if (stdoutLen > maxBytes) {
         overflow = true;
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          /* ignore */
-        }
+        killProcessTree(child, { platform, env });
         return;
       }
       stdoutChunks.push(chunk);

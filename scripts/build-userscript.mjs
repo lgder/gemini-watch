@@ -9,6 +9,11 @@ const MODULES_DIR = path.join(ROOT, "src", "userscript", "modules");
 const CORE_ENTRY = path.join(ROOT, "src", "userscript", "core", "index.mjs");
 const DIST_FILE = path.join(ROOT, "dist", "gemini-watch.user.js");
 
+function toPosixRelativeImport(absFile) {
+  const rel = path.relative(ROOT, absFile).replace(/\\/g, "/");
+  return rel.startsWith(".") ? rel : `./${rel}`;
+}
+
 function readPackageVersion() {
   const pkgPath = path.join(ROOT, "package.json");
   const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
@@ -66,9 +71,9 @@ function buildBanner(version, modules) {
 
 function createVirtualEntryCode(version, modules) {
   const lines = [];
-  lines.push(`import { boot } from ${JSON.stringify(CORE_ENTRY)};`);
+  lines.push(`import { boot } from ${JSON.stringify(toPosixRelativeImport(CORE_ENTRY))};`);
   modules.forEach((mod, idx) => {
-    lines.push(`import mod_${idx} from ${JSON.stringify(mod.entryFile)};`);
+    lines.push(`import mod_${idx} from ${JSON.stringify(toPosixRelativeImport(mod.entryFile))};`);
   });
   const list = modules.map((_, idx) => `mod_${idx}`).join(", ");
   lines.push(`boot([${list}], { version: ${JSON.stringify(version)} });`);

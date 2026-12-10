@@ -13,7 +13,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { errorCode, loadConfig, realpathOrResolved } from "./core/config.mjs";
+import { errorCode, loadConfig, pathKey, realpathOrResolved } from "./core/config.mjs";
 import { createRouter, isValidLoopbackHost, readBody, readJsonBody, sendJSON } from "./core/http.mjs";
 import { createRepliesCore } from "./core/replies.mjs";
 import { createRepoRegistry } from "./core/repo-registry.mjs";
@@ -25,9 +25,33 @@ import {
   writeJsonAtomic,
 } from "./core/storage.mjs";
 
+const ENTRY_PATH = fileURLToPath(import.meta.url);
+
 function defaultLog(msg, fields = {}) {
   const line = JSON.stringify({ time: new Date().toISOString(), msg, ...fields });
   process.stdout.write(`${line}\n`);
+}
+
+function writePidFileSafe(pidPath, payload, log) {
+  if (!pidPath) return;
+  try {
+    writeJsonAtomic(pidPath, payload);
+  } catch (err) {
+    log("pid_file_write_failed", { path: pidPath, error: errorCode(err) });
+  }
+}
+
+function removePidFileIfOwned(pidPath) {
+  if (!pidPath) return;
+  try {
+    const raw = fs.readFileSync(pidPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed?.pid === process.pid) {
+      fs.rmSync(pidPath, { force: true });
+    }
+  } catch {
+    /* ignore */
+  }
 }
 
 async function discoverModules(modulesDir, log) {
@@ -188,6 +212,16 @@ export async function createRelayServer(options = {}) {
     const addr = server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : config.port;
     config.port = actualPort;
+    writePidFileSafe(
+      config.pidPath,
+      {
+        pid: process.pid,
+        port: actualPort,
+        started_at: new Date().toISOString(),
+        entry: ENTRY_PATH,
+      },
+      log,
+    );
     return {
       host: config.host,
       port: actualPort,
@@ -197,6 +231,7 @@ export async function createRelayServer(options = {}) {
 
   async function close({ drainTimeoutMs = 3000 } = {}) {
     await router.waitForIdle(drainTimeoutMs);
+    removePidFileIfOwned(config.pidPath);
     if (!server.listening) return;
     await new Promise((resolve) => {
       server.close(() => resolve());
@@ -228,6 +263,7 @@ export async function startRelayServer(options = {}) {
   ctx.log("relay_started", {
     host: info.host,
     port: info.port,
+    pid: process.pid,
     state_dir: config.stateDir,
     userscript: config.userscriptPath,
     replies_jsonl: config.repliesJsonlPath,
@@ -257,7 +293,7 @@ export async function startRelayServer(options = {}) {
 
 const isMainModule =
   Boolean(process.argv[1]) &&
-  realpathOrResolved(process.argv[1]) === realpathOrResolved(fileURLToPath(import.meta.url));
+  pathKey(realpathOrResolved(process.argv[1])) === pathKey(realpathOrResolved(ENTRY_PATH));
 
 if (isMainModule) {
   startRelayServer().catch((err) => {

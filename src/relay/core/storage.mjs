@@ -3,6 +3,65 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
+const WIN_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const WIN_RETRY_DELAYS_MS = [10, 20, 40, 80, 160];
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  try {
+    const sab = new SharedArrayBuffer(4);
+    const view = new Int32Array(sab);
+    Atomics.wait(view, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      /* fallback spin if SharedArrayBuffer is disabled */
+    }
+  }
+}
+
+export function renameWithRetrySync(srcPath, destPath, platform = process.platform) {
+  if (platform !== "win32") {
+    fs.renameSync(srcPath, destPath);
+    return;
+  }
+  let lastErr;
+  for (let attempt = 0; attempt <= WIN_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      fs.renameSync(srcPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!WIN_RETRY_CODES.has(err?.code) || attempt === WIN_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      sleepSync(WIN_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+  throw lastErr;
+}
+
+export function unlinkWithRetrySync(filePath, platform = process.platform) {
+  if (platform !== "win32") {
+    fs.unlinkSync(filePath);
+    return;
+  }
+  let lastErr;
+  for (let attempt = 0; attempt <= WIN_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      fs.unlinkSync(filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!WIN_RETRY_CODES.has(err?.code) || attempt === WIN_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      sleepSync(WIN_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+  throw lastErr;
+}
+
 export function parseJSON(line) {
   try {
     return JSON.parse(line);
@@ -21,7 +80,7 @@ export function writeJsonAtomic(filePath, payload) {
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
     fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(tmpPath, filePath);
+    renameWithRetrySync(tmpPath, filePath);
   } catch (err) {
     try {
       fs.rmSync(tmpPath, { force: true });

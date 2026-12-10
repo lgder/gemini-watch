@@ -1,0 +1,2 @@
+*.sh text eol=lf
+systemd/*.service text eol=lf

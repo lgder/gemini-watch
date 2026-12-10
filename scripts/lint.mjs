@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { findExecutableInPath } from "../src/relay/core/config.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -36,15 +37,39 @@ for (const file of files) {
   if (res.status !== 0) process.exit(res.status ?? 1);
 }
 
-const bashCheck = spawnSync("bash", ["-n", path.join(ROOT, "install.sh")], { stdio: "inherit" });
-if (bashCheck.status !== 0) process.exit(bashCheck.status ?? 1);
+let checkedInstallSh = false;
+if (process.platform !== "win32") {
+  const bashBin = findExecutableInPath("bash");
+  if (bashBin) {
+    const bashCheck = spawnSync(bashBin, ["-n", path.join(ROOT, "install.sh")], {
+      stdio: "inherit",
+    });
+    if (bashCheck.status !== 0) process.exit(bashCheck.status ?? 1);
+    checkedInstallSh = true;
+  } else {
+    console.log("bash not found, skipping install.sh syntax check");
+  }
+} else {
+  console.log("win32 detected, skipping install.sh bash -n check");
+}
 
-const oxlintWhich = spawnSync("bash", ["-lc", "command -v oxlint"], { encoding: "utf8" });
-if (oxlintWhich.status === 0 && oxlintWhich.stdout.trim()) {
-  const ox = spawnSync("oxlint", files, { stdio: "inherit" });
+const oxlintBin = findExecutableInPath("oxlint");
+if (oxlintBin) {
+  let ox;
+  if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(oxlintBin)) {
+    const cmdLine = `""${oxlintBin}" ${files.map((f) => `"${f}"`).join(" ")}"`;
+    ox = spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmdLine], {
+      stdio: "inherit",
+      windowsVerbatimArguments: true,
+    });
+  } else {
+    ox = spawnSync(oxlintBin, files, { stdio: "inherit" });
+  }
   if (ox.status !== 0) process.exit(ox.status ?? 1);
 } else {
   console.log("oxlint not found, skipping");
 }
 
-console.log(`lint passed (${files.length} JS files + install.sh)`);
+console.log(
+  `lint passed (${files.length} JS files${checkedInstallSh ? " + install.sh" : ""})`,
+);

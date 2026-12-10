@@ -208,6 +208,7 @@ export function createRouter({
       const extras = getHealthExtras ? getHealthExtras() : {};
       sendJSON(res, 200, {
         ok: true,
+        pid: process.pid,
         uptime_s: Math.round((Date.now() - startedAt) / 1000),
         port: config.port,
         state_dir: config.stateDir,

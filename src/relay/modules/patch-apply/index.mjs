@@ -7,15 +7,18 @@ import {
   clampInt,
   errorCode,
   expandHomePath,
+  findExecutableInPath,
+  getEnvValueCaseInsensitive,
   isInsideRoot,
   parsePathListEnv,
+  pathKey,
   realpathOrResolved,
   shortenHomePath,
   stripMatchingQuotes,
 } from "../../core/config.mjs";
-import { runGitBuffer, runShellCommand } from "../../core/process.mjs";
+import { resolveExecShell, runGitBuffer, runShellCommand } from "../../core/process.mjs";
 import { deriveArchiveStem } from "../../core/repo-registry.mjs";
-import { appendJsonl, parseJSON } from "../../core/storage.mjs";
+import { appendJsonl, parseJSON, unlinkWithRetrySync } from "../../core/storage.mjs";
 
 export const PATCH_DEFAULT_SCAN_DIRS = ["~/Downloads"];
 export const PATCH_DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
@@ -564,13 +567,13 @@ export function identifyPatchTarget({
     };
   }
 
-  const recentSet = new Set(recentPacks.map((r) => r.resolved));
+  const recentSet = new Set(recentPacks.map((r) => pathKey(r.resolved)));
   const gitRepos = candidates
     .filter((c) => c && c.exists && c.is_git && !c.is_bare_git)
     .map((c) => ({
       ...c,
       stem: deriveArchiveStem(c.resolved),
-      isRecent: recentSet.has(c.resolved),
+      isRecent: recentSet.has(pathKey(c.resolved)),
     }));
 
   const disambiguate = (matches, reason, confidence) => {
@@ -636,15 +639,15 @@ export function identifyPatchTarget({
     const hint = meta.headerRepo.trim();
     const hintLower = hint.toLowerCase();
     const hintExpanded =
-      hint.includes("/") || hint.startsWith("~")
-        ? realpathOrResolved(expandHomePath(hint, defaultCwd))
+      hint.includes("/") || hint.includes("\\") || hint.startsWith("~")
+        ? pathKey(realpathOrResolved(expandHomePath(hint, defaultCwd)))
         : null;
     const headerMatches = gitRepos.filter(
       (r) =>
         r.stem.toLowerCase() === hintLower ||
         r.name.toLowerCase() === hintLower ||
         r.path === hint ||
-        (hintExpanded && r.resolved === hintExpanded),
+        (hintExpanded && pathKey(r.resolved) === hintExpanded),
     );
     const res = disambiguate(headerMatches, "header", "high");
     if (res) return res;
@@ -770,7 +773,7 @@ export function loadPatchAppliedIndex(logPath) {
     if (!rec || typeof rec.repo_dir !== "string" || typeof rec.patch_sha256 !== "string") {
       continue;
     }
-    const key = `${realpathOrResolved(rec.repo_dir)}\0${rec.patch_sha256}`;
+    const key = `${pathKey(realpathOrResolved(rec.repo_dir))}\0${rec.patch_sha256}`;
     index.set(key, rec);
   }
   return index;
@@ -788,7 +791,7 @@ export function findAppliedPatchRecord({ repoDir, content, appliedIndex = null, 
   if (!repoDir || typeof content !== "string") return null;
   const index = appliedIndex ?? loadPatchAppliedIndex(appliedLogPath);
   if (!index || index.size === 0) return null;
-  const key = `${realpathOrResolved(repoDir)}\0${computePatchSha256(content)}`;
+  const key = `${pathKey(realpathOrResolved(repoDir))}\0${computePatchSha256(content)}`;
   return index.get(key) ?? null;
 }
 
@@ -840,10 +843,18 @@ export async function inspectPatchForRepo({
     };
   }
 
-  const tryCheck = (level) =>
+  const applyLineEndingMode = (rawText, mode) => {
+    if (mode === "crlf") return String(rawText ?? "").replace(/\r?\n/g, "\r\n");
+    if (mode === "lf") return String(rawText ?? "").replace(/\r\n/g, "\n");
+    return String(rawText ?? "");
+  };
+  const altLineEndingMode = content.includes("\r\n") ? "lf" : "crlf";
+  const lineEndingModes = ["original", altLineEndingMode];
+
+  const tryCheck = (level, mode = "original") =>
     runGitBuffer(["-C", repoDir, "apply", "--check", `-p${level}`, "-"], {
       cwd: repoDir,
-      input: content,
+      input: applyLineEndingMode(content, mode),
     });
 
   const appliedRecord = findAppliedPatchRecord({
@@ -854,7 +865,8 @@ export async function inspectPatchForRepo({
   });
 
   let usedStrip = stripLevel === 2 ? 2 : 1;
-  let checkRes = await tryCheck(usedStrip);
+  let usedLineEndingMode = "original";
+  let checkRes = await tryCheck(usedStrip, "original");
 
   // 若 -p1 失败且补丁所有路径都带外层 <stem>/ 前缀，自动尝试 -p2
   let triedP2 = false;
@@ -865,10 +877,24 @@ export async function inspectPatchForRepo({
       parsedMeta.files.every((f) => f.path && f.path.toLowerCase().startsWith(`${stemLower}/`));
     if (allPrefixed) {
       triedP2 = true;
-      const p2Res = await tryCheck(2);
+      const p2Res = await tryCheck(2, "original");
       if (p2Res.ok) {
         usedStrip = 2;
         checkRes = p2Res;
+      }
+    }
+  }
+
+  // Windows core.autocrlf=true 工作区常见 LF/CRLF 差异：回退尝试另一种换行符
+  if (!checkRes.ok) {
+    const altLevels = triedP2 ? [usedStrip, 2] : [usedStrip];
+    for (const lvl of altLevels) {
+      const altRes = await tryCheck(lvl, altLineEndingMode);
+      if (altRes.ok) {
+        usedStrip = lvl;
+        usedLineEndingMode = altLineEndingMode;
+        checkRes = altRes;
+        break;
       }
     }
   }
@@ -891,23 +917,26 @@ export async function inspectPatchForRepo({
       };
     }
     const reverseLevels = triedP2 ? [usedStrip, 2] : [usedStrip];
-    for (const revLevel of reverseLevels) {
-      const reverseRes = await runGitBuffer(
-        ["-C", repoDir, "apply", "--check", "--reverse", `-p${revLevel}`, "-"],
-        { cwd: repoDir, input: content },
-      );
-      if (reverseRes.ok) {
-        return {
-          ok: false,
-          status: "already_applied",
-          can_apply: false,
-          error: "already_applied",
-          strip_level: revLevel,
-          dirty_touched_files: [],
-          applied_at: null,
-          applied_source: "reverse",
-          detail: "反向校验通过：该补丁似乎已应用到当前仓库，已阻止重复应用。",
-        };
+    for (const mode of lineEndingModes) {
+      const candidateInput = applyLineEndingMode(content, mode);
+      for (const revLevel of reverseLevels) {
+        const reverseRes = await runGitBuffer(
+          ["-C", repoDir, "apply", "--check", "--reverse", `-p${revLevel}`, "-"],
+          { cwd: repoDir, input: candidateInput },
+        );
+        if (reverseRes.ok) {
+          return {
+            ok: false,
+            status: "already_applied",
+            can_apply: false,
+            error: "already_applied",
+            strip_level: revLevel,
+            dirty_touched_files: [],
+            applied_at: null,
+            applied_source: "reverse",
+            detail: "反向校验通过：该补丁似乎已应用到当前仓库，已阻止重复应用。",
+          };
+        }
       }
     }
     return {
@@ -949,6 +978,7 @@ export async function inspectPatchForRepo({
     can_apply: true,
     error: null,
     strip_level: usedStrip,
+    line_ending_mode: usedLineEndingMode,
     dirty_touched_files: dirtyTouchedFiles,
     ...(appliedRecord?.applied_at ? { previously_applied_at: appliedRecord.applied_at } : {}),
     detail: "",
@@ -986,9 +1016,15 @@ export async function applyPatchToRepo({
     };
   }
 
+  const effectiveInput =
+    check.line_ending_mode === "crlf"
+      ? String(content ?? "").replace(/\r?\n/g, "\r\n")
+      : check.line_ending_mode === "lf"
+        ? String(content ?? "").replace(/\r\n/g, "\n")
+        : content;
   const applyRes = await runGitBuffer(["-C", repoDir, "apply", `-p${check.strip_level}`, "-"], {
     cwd: repoDir,
-    input: content,
+    input: effectiveInput,
   });
   if (!applyRes.ok) {
     return {
@@ -1023,7 +1059,10 @@ export function deleteAllowedPatchFile(
   }
   const expanded = expandHomePath(rawFilePath.trim(), defaultCwd);
   const baseName = path.basename(expanded);
-  if (!/\.(?:patch|diff)$/i.test(baseName)) {
+  if (
+    !/\.(?:patch|diff)$/i.test(baseName) ||
+    (process.platform === "win32" && baseName.includes(":"))
+  ) {
     return {
       ok: false,
       deleted: false,
@@ -1117,7 +1156,7 @@ export function deleteAllowedPatchFile(
     }
   }
   try {
-    fs.unlinkSync(candidateInRealParent);
+    unlinkWithRetrySync(candidateInRealParent);
     return {
       ok: true,
       deleted: true,
@@ -1182,43 +1221,18 @@ const LINUX_FALLBACK_TERMINALS = [
   "xterm",
 ];
 
-function findExecutableInPath(cmd, envPath = process.env.PATH || "") {
-  if (!cmd || typeof cmd !== "string") return null;
-  const trimmed = cmd.trim();
-  if (!trimmed) return null;
-  const isPathLike = trimmed.includes("/") || trimmed.includes("\\");
-  if (isPathLike) {
-    try {
-      const st = fs.statSync(trimmed);
-      if (st.isFile()) {
-        fs.accessSync(trimmed, fs.constants.X_OK);
-        return trimmed;
-      }
-    } catch {
-      return null;
-    }
-    return null;
+function splitCommandTokens(rawCmd) {
+  const tokens = [];
+  const re = /"([^"]+)"|'([^']+)'|(\S+)/g;
+  let match;
+  while ((match = re.exec(String(rawCmd ?? ""))) !== null) {
+    tokens.push(match[1] ?? match[2] ?? match[3]);
   }
-  for (const dir of String(envPath).split(path.delimiter)) {
-    if (!dir) continue;
-    const candidate = path.join(dir, trimmed);
-    try {
-      const st = fs.statSync(candidate);
-      if (st.isFile()) {
-        fs.accessSync(candidate, fs.constants.X_OK);
-        return candidate;
-      }
-    } catch {
-      /* continue */
-    }
-  }
-  return null;
+  return tokens;
 }
 
 function buildTerminalLaunchForCommand(rawCmd, repoDir, whichFn) {
-  const trimmed = String(rawCmd ?? "").trim();
-  if (!trimmed) return null;
-  const parts = trimmed.split(/\s+/).filter(Boolean);
+  const parts = splitCommandTokens(String(rawCmd ?? "").trim());
   if (parts.length === 0) return null;
   const bin = parts[0];
   const extraArgs = parts.slice(1);
@@ -1238,7 +1252,7 @@ export function resolveTerminalLaunch(
   repoDir,
   { platform = process.platform, env = process.env, which = null } = {},
 ) {
-  const whichFn = which ?? ((cmd) => findExecutableInPath(cmd, env?.PATH ?? ""));
+  const whichFn = which ?? ((cmd) => findExecutableInPath(cmd, { env, platform }));
   const explicitCmd =
     typeof env?.OPEN_TERMINAL_CMD === "string" ? env.OPEN_TERMINAL_CMD.trim() : "";
   if (explicitCmd) {
@@ -1259,7 +1273,8 @@ export function resolveTerminalLaunch(
     return {
       terminal: "cmd.exe",
       command: "cmd.exe",
-      args: ["/c", "start", "cmd.exe", "/K", `cd /d "${repoDir}"`],
+      args: ["/c", "start", "", "cmd.exe"],
+      windowsHide: true,
     };
   }
   const envTerminal = typeof env?.TERMINAL === "string" ? env.TERMINAL.trim() : "";
@@ -1314,10 +1329,22 @@ export function openTerminalInDir(repoDir, opts = {}) {
     };
     let child;
     try {
-      child = spawn(launch.command, launch.args, {
+      const targetPlatform = opts.platform ?? process.platform;
+      const isWinBatch =
+        targetPlatform === "win32" && /\.(?:cmd|bat)$/i.test(String(launch.command ?? ""));
+      const quoteCmdArg = (arg) => `"${String(arg ?? "").replace(/"/g, '""')}"`;
+      const spawnCmd = isWinBatch
+        ? getEnvValueCaseInsensitive(spawnEnv, "ComSpec", targetPlatform) || "cmd.exe"
+        : launch.command;
+      const spawnArgs = isWinBatch
+        ? ["/d", "/s", "/c", `"${[launch.command, ...launch.args].map(quoteCmdArg).join(" ")}"`]
+        : launch.args;
+      child = spawn(spawnCmd, spawnArgs, {
         cwd: repoDir,
         env: spawnEnv,
-        detached: true,
+        detached: targetPlatform !== "win32",
+        windowsHide: Boolean(launch.windowsHide),
+        ...(isWinBatch ? { windowsVerbatimArguments: true } : {}),
         stdio: "ignore",
       });
     } catch (err) {
@@ -1448,8 +1475,9 @@ export default {
           } catch {
             continue;
           }
-          if (!st.isFile() || seen.has(real)) continue;
-          seen.add(real);
+          const realKey = pathKey(real);
+          if (!st.isFile() || seen.has(realKey)) continue;
+          seen.add(realKey);
           found.push({
             filename: ent.name,
             file_path: shortenHomePath(real),
@@ -1533,8 +1561,9 @@ export default {
             },
           };
         }
+        const repoKey = pathKey(repoCheck.cwd);
         const matchedCandidate =
-          repos.find((r) => r.resolved === repoCheck.cwd) ??
+          repos.find((r) => pathKey(r.resolved) === repoKey) ??
           ctx.repos.inspectRepoCandidate(repoCheck.cwd);
         const overlap = meta.valid
           ? probeCandidateOverlap(
@@ -1811,7 +1840,7 @@ export default {
             deletions: applied.deletions,
           };
           await appendPatchAppliedRecord(appliedRecord, appliedLogPath, ctx.log);
-          appliedIndex.set(`${appliedRecord.repo_dir}\0${appliedRecord.patch_sha256}`, appliedRecord);
+          appliedIndex.set(`${pathKey(appliedRecord.repo_dir)}\0${appliedRecord.patch_sha256}`, appliedRecord);
           ctx.log("patch_applied", {
             filename: inspected.filename,
             repo: inspected.repo.path,
@@ -1939,17 +1968,27 @@ export default {
           return;
         }
 
+        const platform = ctx.config.platform ?? process.platform;
+        const shellInfo = resolveExecShell({ platform, env });
+        if (shellInfo.kind !== "posix" && !findExecutableInPath("make", { env, platform })) {
+          ctx.http.sendJSON(res, 400, {
+            ok: false,
+            error: "make_not_found",
+            detail: "未在 PATH 中找到 make，请先安装 GNU make 后再执行 make all",
+          });
+          return;
+        }
+
         const execService = ctx.getService("exec");
         const execCfg = execService?.getConfig ? execService.getConfig() : null;
         const defaultTimeout = execCfg?.timeoutMs ?? MAKE_DEFAULT_TIMEOUT_MS;
         const maxTimeout = execCfg?.maxTimeoutMs ?? MAKE_MAX_TIMEOUT_MS;
         const timeoutMs = clampInt(parsed.body?.timeout_ms, 5000, maxTimeout, defaultTimeout);
-        const quotedCwd = `'${repoCheck.cwd.replace(/'/g, "'\\''")}'`;
         const runCmd = execService?.runCommand
           ? execService.runCommand
-          : (opts) => runShellCommand({ ...opts, env });
+          : (opts) => runShellCommand({ ...opts, env, platform });
         const result = await runCmd({
-          command: `cd -- ${quotedCwd} && make all`,
+          command: "make all",
           cwd: repoCheck.cwd,
           timeoutMs,
         });
@@ -2003,7 +2042,7 @@ export default {
           });
           return;
         }
-        const launched = await openTerminalInDir(repoCheck.cwd, { env });
+        const launched = await openTerminalInDir(repoCheck.cwd, { env, platform: ctx.config.platform ?? process.platform });
         ctx.log("patch_open_terminal", {
           repo: shortenHomePath(repoCheck.cwd),
           ok: launched.ok,
