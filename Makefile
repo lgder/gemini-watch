@@ -8,12 +8,12 @@ MAKEFLAGS += --no-builtin-rules
 
 HEALTH_URL ?= http://127.0.0.1:8710/health
 
-.PHONY: help all ci build lint test deploy
+.PHONY: help all ci build lint test clean deploy deploy-dry-run deploy-migrate
 
 help: ## List all available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_.:-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-all: build lint test ## Build userscript and run full read-only checks and tests
+all: lint test build ## Run full read-only checks, tests, and build
 
 ci: all ## CI pipeline entry point (aligned with local all)
 
@@ -26,7 +26,18 @@ lint: ## Syntax check all JS/shell files and run oxlint if installed
 test: build ## Run Node test suite (builds userscript first)
 	node --test test/*.test.mjs
 
-deploy: build ## Run install.sh and verify local /health endpoint
-	./install.sh
+clean: ## Remove generated build artifacts
+	rm -rf dist
+
+deploy: build ## Deploy systemd user service and verify /health
+	./install.sh --no-build
+	@curl -fsS "$(HEALTH_URL)" >/dev/null
+	@echo "deploy verified: $(HEALTH_URL)"
+
+deploy-dry-run: ## Preview install.sh actions without making changes
+	./install.sh --dry-run
+
+deploy-migrate: build ## Stop legacy chatgpt-watch-relay, deploy, and verify /health
+	./install.sh --no-build --migrate
 	@curl -fsS "$(HEALTH_URL)" >/dev/null
 	@echo "deploy verified: $(HEALTH_URL)"
