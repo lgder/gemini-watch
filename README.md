@@ -102,6 +102,10 @@ curl -fsS http://127.0.0.1:8710/health
 
 - **Relay 模块**：在 `src/relay/modules/<name>/index.mjs` 导出 `default = { name, order?, register(ctx) }`，启动时自动发现并注册（支持 `ctx.addRoute`、`ctx.onReplySaved`、`ctx.registerHealth`、`ctx.registerService`、`ctx.repos.registerPreset`）。
 - **Userscript 模块**：在 `src/userscript/modules/<name>/index.mjs` 导出 `default = { name, order?, descriptionFragment?, register(ctx) }`，执行 `pnpm run build` 自动打包进 `dist/gemini-watch.user.js`（支持 `ctx.hud.registerDockItem`、`ctx.observer.onBeforeReplySend`、`ctx.observer.onReplyComplete`、`ctx.observer.onDomMutation`、`ctx.storage.onStorage`）。
+- **本机私有扩展（不入库、不影响共用 `main`）**：
+  - 默认自动扫描状态目录下的 `modules/relay/<name>/index.mjs` 与 `modules/userscript/<name>/index.mjs`（支持真实目录或软链接，内部模块请保持自包含、不依赖仓库相对路径）。
+  - 也可通过环境变量 `GEMINI_WATCH_EXTRA_RELAY_MODULES` 与 `GEMINI_WATCH_EXTRA_USERSCRIPT_MODULES` 追加更多目录（支持多路径分隔符与 `~`）；安装服务时会自动透传 `GEMINI_WATCH_EXTRA_RELAY_MODULES`。
+  - 如需临时禁用外部扩展，设置 `GEMINI_WATCH_NO_EXTERNAL_MODULES=1`。
 
 ## 常用命令
 

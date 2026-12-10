@@ -67,7 +67,8 @@ export function expandHomePath(
 
 export function realpathOrResolved(targetPath, { platform = process.platform } = {}) {
   const p = pathModFor(platform);
-  const cleaned = platform === "win32" ? stripWindowsExtendedPrefix(targetPath) : String(targetPath ?? "");
+  const cleaned =
+    platform === "win32" ? stripWindowsExtendedPrefix(targetPath) : String(targetPath ?? "");
   if (platform === process.platform) {
     try {
       const real = fs.realpathSync(cleaned);
@@ -82,7 +83,9 @@ export function realpathOrResolved(targetPath, { platform = process.platform } =
 export function pathKey(targetPath, platform = process.platform) {
   const p = pathModFor(platform);
   const cleaned =
-    platform === "win32" ? stripWindowsExtendedPrefix(String(targetPath ?? "")) : String(targetPath ?? "");
+    platform === "win32"
+      ? stripWindowsExtendedPrefix(String(targetPath ?? ""))
+      : String(targetPath ?? "");
   const resolved = p.resolve(cleaned);
   return platform === "win32" ? resolved.toLowerCase() : resolved;
 }
@@ -108,10 +111,9 @@ export function parseAllowedRoots(
   const seen = new Set();
   const roots = [];
   for (const entry of entries) {
-    const resolved = realpathOrResolved(
-      expandHomePath(entry, defaultRoot, { platform, homeDir }),
-      { platform },
-    );
+    const resolved = realpathOrResolved(expandHomePath(entry, defaultRoot, { platform, homeDir }), {
+      platform,
+    });
     const key = pathKey(resolved, platform);
     if (!seen.has(key)) {
       seen.add(key);
@@ -231,7 +233,8 @@ export function resolveStateDir(
   if (typeof env?.XDG_STATE_HOME === "string" && env.XDG_STATE_HOME.trim()) {
     const xdgRaw = env.XDG_STATE_HOME.trim();
     // Ignore MSYS/Git Bash POSIX-style XDG_STATE_HOME (e.g. /c/Users/...) on Windows
-    const isMsysPosixPath = platform === "win32" && xdgRaw.startsWith("/") && !xdgRaw.startsWith("//");
+    const isMsysPosixPath =
+      platform === "win32" && xdgRaw.startsWith("/") && !xdgRaw.startsWith("//");
     if (!isMsysPosixPath) {
       return p.join(expandHomePath(xdgRaw, homeDir, { platform, homeDir }), "gemini-watch");
     }
@@ -343,6 +346,32 @@ export function findExecutableInPath(
   return null;
 }
 
+export function resolveExtraModuleDirs(
+  rawEnv,
+  defaultDir = null,
+  { platform = process.platform, homeDir = os.homedir() } = {},
+) {
+  const entries = parsePathListEnv(rawEnv, [], { platform });
+  const candidates = [];
+  if (typeof defaultDir === "string" && defaultDir.trim()) {
+    candidates.push(defaultDir.trim());
+  }
+  candidates.push(...entries);
+  const seen = new Set();
+  const dirs = [];
+  for (const entry of candidates) {
+    const resolved = realpathOrResolved(expandHomePath(entry, homeDir, { platform, homeDir }), {
+      platform,
+    });
+    const key = pathKey(resolved, platform);
+    if (!seen.has(key)) {
+      seen.add(key);
+      dirs.push(resolved);
+    }
+  }
+  return dirs;
+}
+
 export function loadConfig(options = {}) {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
@@ -354,6 +383,21 @@ export function loadConfig(options = {}) {
   const stateDir = resolveStateDir(env, options.stateDir ?? null, { platform });
   const repoRoot = options.repoRoot ? path.resolve(options.repoRoot) : REPO_ROOT;
   const modulesDir = options.modulesDir ? path.resolve(options.modulesDir) : DEFAULT_MODULES_DIR;
+  const disableExternal =
+    options.extraModulesDirs === null ||
+    env.GEMINI_WATCH_NO_EXTERNAL_MODULES === "1" ||
+    (Boolean(options.modulesDir) && !Array.isArray(options.extraModulesDirs));
+  const extraModulesDirs = disableExternal
+    ? []
+    : Array.isArray(options.extraModulesDirs)
+      ? options.extraModulesDirs.map((dir) =>
+          realpathOrResolved(expandHomePath(dir, os.homedir(), { platform }), { platform }),
+        )
+      : resolveExtraModuleDirs(
+          env.GEMINI_WATCH_EXTRA_RELAY_MODULES,
+          pathModFor(platform).join(stateDir, "modules", "relay"),
+          { platform },
+        );
   const userscriptPath =
     typeof options.userscriptPath === "string" && options.userscriptPath.trim()
       ? expandHomePath(options.userscriptPath.trim(), os.homedir(), { platform })
@@ -384,6 +428,7 @@ export function loadConfig(options = {}) {
     port,
     repoRoot,
     modulesDir,
+    extraModulesDirs,
     stateDir,
     userscriptPath,
     defaultCwd,

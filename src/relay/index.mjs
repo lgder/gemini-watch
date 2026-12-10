@@ -14,7 +14,13 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { errorCode, loadConfig, pathKey, realpathOrResolved } from "./core/config.mjs";
-import { createRouter, isValidLoopbackHost, readBody, readJsonBody, sendJSON } from "./core/http.mjs";
+import {
+  createRouter,
+  isValidLoopbackHost,
+  readBody,
+  readJsonBody,
+  sendJSON,
+} from "./core/http.mjs";
 import { createRepliesCore } from "./core/replies.mjs";
 import { createRepoRegistry } from "./core/repo-registry.mjs";
 import {
@@ -54,36 +60,63 @@ function removePidFileIfOwned(pidPath) {
   }
 }
 
-async function discoverModules(modulesDir, log) {
-  if (!modulesDir || !fs.existsSync(modulesDir)) return [];
-  let entries;
-  try {
-    entries = fs.readdirSync(modulesDir, { withFileTypes: true });
-  } catch (err) {
-    log("modules_scan_failed", { dir: modulesDir, error: errorCode(err) });
-    return [];
-  }
-
-  const dirNames = entries
-    .filter((ent) => ent.isDirectory() && !ent.name.startsWith("."))
-    .map((ent) => ent.name)
-    .sort();
-
+async function discoverModules(modulesDirs, log) {
+  const dirs = Array.isArray(modulesDirs) ? modulesDirs : [modulesDirs];
   const discovered = [];
-  for (const dirName of dirNames) {
-    const entryPath = path.join(modulesDir, dirName, "index.mjs");
-    if (!fs.existsSync(entryPath)) continue;
-    const modNs = await import(pathToFileURL(entryPath).href);
-    const mod = modNs?.default;
-    if (!mod || typeof mod.register !== "function") {
-      throw new Error(`Invalid relay module at ${entryPath}: default export must provide register(ctx)`);
+  const seenDirNames = new Set();
+  const seenModuleNames = new Set();
+
+  for (const modulesDir of dirs) {
+    if (!modulesDir || !fs.existsSync(modulesDir)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(modulesDir, { withFileTypes: true });
+    } catch (err) {
+      log("modules_scan_failed", { dir: modulesDir, error: errorCode(err) });
+      continue;
     }
-    const name = typeof mod.name === "string" && mod.name.trim() ? mod.name.trim() : dirName;
-    const order = Number.isFinite(mod.order) ? mod.order : 100;
-    discovered.push({ name, order, dirName, entryPath, register: mod.register });
+
+    const dirNames = entries
+      .filter((ent) => !ent.name.startsWith(".") && (ent.isDirectory() || ent.isSymbolicLink()))
+      .map((ent) => ent.name)
+      .sort();
+
+    for (const dirName of dirNames) {
+      const modDirPath = path.join(modulesDir, dirName);
+      const entryPath = path.join(modDirPath, "index.mjs");
+      try {
+        if (!fs.statSync(modDirPath).isDirectory()) continue;
+        if (!fs.statSync(entryPath).isFile()) continue;
+      } catch {
+        continue;
+      }
+      if (seenDirNames.has(dirName)) {
+        log("module_duplicate_skipped", { dirName, path: entryPath });
+        continue;
+      }
+      const resolvedEntry = realpathOrResolved(entryPath);
+      const modNs = await import(pathToFileURL(resolvedEntry).href);
+      const mod = modNs?.default;
+      if (!mod || typeof mod.register !== "function") {
+        throw new Error(
+          `Invalid relay module at ${entryPath}: default export must provide register(ctx)`,
+        );
+      }
+      const name = typeof mod.name === "string" && mod.name.trim() ? mod.name.trim() : dirName;
+      if (seenModuleNames.has(name)) {
+        log("module_duplicate_skipped", { name, dirName, path: entryPath });
+        continue;
+      }
+      seenDirNames.add(dirName);
+      seenModuleNames.add(name);
+      const order = Number.isFinite(mod.order) ? mod.order : 100;
+      discovered.push({ name, order, dirName, entryPath, register: mod.register });
+    }
   }
 
-  discovered.sort((a, b) => (a.order !== b.order ? a.order - b.order : a.dirName.localeCompare(b.dirName)));
+  discovered.sort((a, b) =>
+    a.order !== b.order ? a.order - b.order : a.dirName.localeCompare(b.dirName),
+  );
   return discovered;
 }
 
@@ -176,7 +209,10 @@ export async function createRelayServer(options = {}) {
     log,
   };
 
-  const modules = await discoverModules(config.modulesDir, log);
+  const modules = await discoverModules(
+    [config.modulesDir, ...(config.extraModulesDirs ?? [])],
+    log,
+  );
   for (const mod of modules) {
     const moduleCtx = {
       ...baseCtx,

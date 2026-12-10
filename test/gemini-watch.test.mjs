@@ -4,6 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import os from "node:os";
+import {
+  buildUserscript,
+  discoverModules,
+  resolveUserscriptModuleDirs,
+} from "../scripts/build-userscript.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
@@ -252,7 +258,8 @@ function createMockEnv(initialPath = "/app/conv123") {
           if (cls && !el.className.split(/\s+/).includes(cls)) return false;
         }
         for (const [k, op, v] of attrMatches) {
-          const actual = k === "disabled" ? (el.disabled ? "" : el.getAttribute(k)) : el.getAttribute(k);
+          const actual =
+            k === "disabled" ? (el.disabled ? "" : el.getAttribute(k)) : el.getAttribute(k);
           if (op === null) {
             if (actual === null) return false;
           } else if (op === "=") {
@@ -562,7 +569,13 @@ function createMockEnv(initialPath = "/app/conv123") {
           },
           strip_level: 1,
           summary: { files: ["src/app.mjs"], additions: 3, deletions: 1, hunks: 1 },
-          check: { ok: true, status: "clean", can_apply: true, dirty_touched_files: [], detail: "" },
+          check: {
+            ok: true,
+            status: "clean",
+            can_apply: true,
+            dirty_touched_files: [],
+            detail: "",
+          },
         })),
         repos: [
           { name: "alpha", stem: "alpha", path: "~/repo/alpha", has_make_all: true },
@@ -789,7 +802,10 @@ function createMockEnv(initialPath = "/app/conv123") {
       });
       const handler = responders[key];
       if (!handler) {
-        opts.onload({ status: 404, responseText: JSON.stringify({ ok: false, error: "not_found" }) });
+        opts.onload({
+          status: 404,
+          responseText: JSON.stringify({ ok: false, error: "not_found" }),
+        });
         return;
       }
       const res = handler(body, parsedUrl, opts);
@@ -931,10 +947,9 @@ test("构建产物头部元信息正确且源码与产物无历史耦合残留",
     "thinking-level",
   ]);
   const modulesDir = path.join(USERSCRIPT_SRC_DIR, "modules");
-  const extraModules = fs
-    .readdirSync(modulesDir, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && !coreModuleNames.has(d.name))
-    .map((d) => d.name);
+  const extraModules = discoverModules()
+    .filter((m) => !coreModuleNames.has(m.name))
+    .map((m) => m.name);
 
   for (const file of walkFiles(path.join(USERSCRIPT_SRC_DIR, "core"))) {
     const content = fs.readFileSync(file, "utf8");
@@ -947,7 +962,11 @@ test("构建产物头部元信息正确且源码与产物无历史耦合残留",
     }
   }
   if (extraModules.length === 0) {
-    assert.equal(forbiddenRe.test(distCode), false, "dist bundle must not contain forbidden coupling");
+    assert.equal(
+      forbiddenRe.test(distCode),
+      false,
+      "dist bundle must not contain forbidden coupling",
+    );
   }
 
   const env = createMockEnv("/app/conv123");
@@ -1213,7 +1232,12 @@ test("patch-apply 模块：单活面板切换、列表渲染、冲突拦截、�
           repo: { name: "beta", path: "~/repo/beta", has_make_all: false },
           strip_level: 1,
           summary: { files: ["b.mjs"], additions: 1, deletions: 1, hunks: 1 },
-          check: { ok: false, status: "conflict", can_apply: false, detail: "patch failed: b.mjs:1" },
+          check: {
+            ok: false,
+            status: "conflict",
+            can_apply: false,
+            detail: "patch failed: b.mjs:1",
+          },
         },
       ],
       repos: [
@@ -1270,7 +1294,9 @@ test("handoff 模块：生成交接摘要并在新会话中显示与填入", asy
 
   await hooks.requestHandoffSummary();
   assert.ok(
-    requests.some((r) => r.method === "GET" && r.path === "/api/handoff" && r.search.includes("conv123")),
+    requests.some(
+      (r) => r.method === "GET" && r.path === "/api/handoff" && r.search.includes("conv123"),
+    ),
   );
   assert.ok(env.doc.querySelector(".gw-handoff-card"));
 
@@ -1395,7 +1421,14 @@ test("quota 模块：jSf9Qc 解析、多账号前缀、HUD 渲染、单飞节流
   const nowMs = Date.now();
   const fiveResetSec = Math.floor((nowMs + 2 * 3600 * 1000) / 1000);
   const weekResetSec = Math.floor((nowMs + 3 * 24 * 3600 * 1000) / 1000);
-  const makeBatchResp = ({ tier = 2, r5 = 0.424, rw = 0.18, credits = 120, s5 = fiveResetSec, sw = weekResetSec } = {}) => {
+  const makeBatchResp = ({
+    tier = 2,
+    r5 = 0.424,
+    rw = 0.18,
+    credits = 120,
+    s5 = fiveResetSec,
+    sw = weekResetSec,
+  } = {}) => {
     const inner = JSON.stringify([
       tier,
       [
@@ -1418,7 +1451,8 @@ test("quota 模块：jSf9Qc 解析、多账号前缀、HUD 渲染、单飞节流
     "empty_payload",
   );
   assert.equal(
-    hooks.parseBatchExecuteResponse(`)]}'\n${JSON.stringify([["wrb.fr", "otherId", "[]"]])}`).reason,
+    hooks.parseBatchExecuteResponse(`)]}'\n${JSON.stringify([["wrb.fr", "otherId", "[]"]])}`)
+      .reason,
     "frame_not_found",
   );
 
@@ -1480,7 +1514,11 @@ test("quota 模块：jSf9Qc 解析、多账号前缀、HUD 渲染、单飞节流
   assert.equal(fetchRequests.length, 1);
 
   // 高水位变红 + 失败时保留旧缓存并加 !
-  nextResp = () => ({ ok: true, status: 200, text: async () => makeBatchResp({ r5: 0.92, rw: 0.4 }) });
+  nextResp = () => ({
+    ok: true,
+    status: 200,
+    text: async () => makeBatchResp({ r5: 0.92, rw: 0.4 }),
+  });
   const highRes = await hooks.refreshQuota({ force: true, reason: "manual_high" });
   assert.equal(highRes.ok, true);
   assert.ok(doc.querySelector(".gw-quota-dock").classList.contains("gw-quota-danger"));
@@ -1488,7 +1526,10 @@ test("quota 模块：jSf9Qc 解析、多账号前缀、HUD 渲染、单飞节流
   nextResp = () => ({ ok: false, status: 500, text: async () => "err" });
   const errRes = await hooks.refreshQuota({ force: true, reason: "manual_err" });
   assert.equal(errRes.ok, false);
-  assert.equal(doc.querySelector(".gw-quota-dock").textContent, `92% 2h ${expectedFiveClock} · W 40% !`);
+  assert.equal(
+    doc.querySelector(".gw-quota-dock").textContent,
+    `92% 2h ${expectedFiveClock} · W 40% !`,
+  );
   assert.match(doc.querySelector(".gw-quota-card").textContent, /HTTP 500/);
 
   // 离开 /app 路由时自动关闭面板
@@ -1510,7 +1551,11 @@ test("quota 模块：jSf9Qc 解析、多账号前缀、HUD 渲染、单飞节流
   locationObj.assign("https://gemini.google.com/u/0/app/conv99");
   hooks.scan();
   assert.ok(slowResolvers.length >= 1);
-  slowResolvers[0]({ ok: true, status: 200, text: async () => makeBatchResp({ r5: 0.11, rw: 0.12 }) });
+  slowResolvers[0]({
+    ok: true,
+    status: 200,
+    text: async () => makeBatchResp({ r5: 0.11, rw: 0.12 }),
+  });
   const slowResult = await slowPromise;
   assert.equal(slowResult.stale, true);
   // 也释放切账号后自动触发的 u/0 请求，避免未决 Promise 残留
@@ -1525,7 +1570,13 @@ test("quota 模块边界：null 比例拦截、Xray pageFetch 不双发、5h 时
   const { hooks, unsafeWin, doc, fetchRequests, sandbox } = env;
 
   // 1. row[1] 为 null 或 "" 不得静默解析为 0%
-  const nullRatioInner = JSON.stringify([2, [[10, null, 1, [[1800000000, 0]]], [20, "", 2, [[1800000000, 0]]]]]);
+  const nullRatioInner = JSON.stringify([
+    2,
+    [
+      [10, null, 1, [[1800000000, 0]]],
+      [20, "", 2, [[1800000000, 0]]],
+    ],
+  ]);
   const nullRatioResp = `)]}'\n${JSON.stringify([["wrb.fr", "jSf9Qc", nullRatioInner]])}`;
   assert.equal(hooks.parseBatchExecuteResponse(nullRatioResp).ok, false);
   assert.equal(hooks.parseBatchExecuteResponse(nullRatioResp).reason, "empty_quota_rows");
@@ -1591,11 +1642,19 @@ test("quota 模块边界：null 比例拦截、Xray pageFetch 不双发、5h 时
   assert.equal(p1, p2);
   assert.equal(resolvers.length, 1);
   const future5hSec = Math.floor((nowMs + 3600 * 1000) / 1000);
-  resolvers[0]({ ok: true, status: 200, text: async () => makeResp(future5hSec, futureWeekSec, 0.6, 0.25) });
+  resolvers[0]({
+    ok: true,
+    status: 200,
+    text: async () => makeResp(future5hSec, futureWeekSec, 0.6, 0.25),
+  });
   await p1;
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(resolvers.length, 2, "在途期间的 reset 应触发一次 follow-up 补刷");
-  resolvers[1]({ ok: true, status: 200, text: async () => makeResp(future5hSec, futureWeekSec, 0.05, 0.25) });
+  resolvers[1]({
+    ok: true,
+    status: 200,
+    text: async () => makeResp(future5hSec, futureWeekSec, 0.05, 0.25),
+  });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(hooks.getQuotaState().data.fiveHour.usedPercent, 5);
 
@@ -1662,8 +1721,14 @@ test("quota 紧凑摘要格式：27% 1h47m HH:MM · W 8% 与边界情况", (t) =
   );
 
   // 整小时、不足 1 小时、已到点与无重置时间
-  assert.equal(hooks.formatCompactCountdown(target.getTime(), target.getTime() - 2 * 3600 * 1000), "2h");
-  assert.equal(hooks.formatCompactCountdown(target.getTime(), target.getTime() - 45 * 60 * 1000), "45m");
+  assert.equal(
+    hooks.formatCompactCountdown(target.getTime(), target.getTime() - 2 * 3600 * 1000),
+    "2h",
+  );
+  assert.equal(
+    hooks.formatCompactCountdown(target.getTime(), target.getTime() - 45 * 60 * 1000),
+    "45m",
+  );
   assert.equal(hooks.formatCompactCountdown(target.getTime(), target.getTime() + 5_000), "0m");
   assert.equal(
     hooks.formatCompactSummary(
@@ -1685,4 +1750,52 @@ test("quota 紧凑摘要格式：27% 1h47m HH:MM · W 8% 与边界情况", (t) =
     ),
     "W 8%",
   );
+});
+
+test("buildUserscript 支持从 stateDir 与 GEMINI_WATCH_EXTRA_USERSCRIPT_MODULES 加载外部扩展（含符号链接）", async () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "gw-ext-us-"));
+  try {
+    const stateDir = path.join(work, "state");
+    const stateModDir = path.join(stateDir, "modules", "userscript", "ext-alpha");
+    fs.mkdirSync(stateModDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(stateModDir, "index.mjs"),
+      `export default { name: "ext-alpha", order: 91, descriptionFragment: "外部 Alpha", register() {} };\n`,
+    );
+
+    const realPluginDir = path.join(work, "real-beta");
+    fs.mkdirSync(realPluginDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(realPluginDir, "index.mjs"),
+      `export default { name: "ext-beta", order: 92, descriptionFragment: "外部 Beta", register() {} };\n`,
+    );
+    const extraDir = path.join(work, "extra-mods");
+    fs.mkdirSync(extraDir, { recursive: true });
+    fs.symlinkSync(realPluginDir, path.join(extraDir, "ext-beta"), "dir");
+
+    // 同名内置模块应优先生效，外部同名会被去重跳过
+    const dupExecDir = path.join(extraDir, "exec");
+    fs.mkdirSync(dupExecDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dupExecDir, "index.mjs"),
+      `export default { name: "exec", order: 99, descriptionFragment: "SHADOW_EXEC", register() {} };\n`,
+    );
+
+    const moduleDirs = resolveUserscriptModuleDirs({
+      stateDir,
+      env: { GEMINI_WATCH_EXTRA_USERSCRIPT_MODULES: extraDir },
+    });
+    const outFile = path.join(work, "dist", "gemini-watch.user.js");
+    const built = await buildUserscript({ outFile, moduleDirs });
+    const names = built.modules.map((m) => m.name);
+    assert.ok(names.includes("ext-alpha"));
+    assert.ok(names.includes("ext-beta"));
+
+    const bundle = fs.readFileSync(outFile, "utf8");
+    assert.match(bundle, /外部 Alpha/);
+    assert.match(bundle, /外部 Beta/);
+    assert.doesNotMatch(bundle, /SHADOW_EXEC/);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
 });

@@ -4,14 +4,46 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+import {
+  pathKey,
+  realpathOrResolved,
+  resolveExtraModuleDirs,
+  resolveStateDir,
+} from "../src/relay/core/config.mjs";
+
+const ENTRY_PATH = fileURLToPath(import.meta.url);
+const ROOT = path.resolve(path.dirname(ENTRY_PATH), "..");
 const MODULES_DIR = path.join(ROOT, "src", "userscript", "modules");
 const CORE_ENTRY = path.join(ROOT, "src", "userscript", "core", "index.mjs");
 const DIST_FILE = path.join(ROOT, "dist", "gemini-watch.user.js");
 
-function toPosixRelativeImport(absFile) {
-  const rel = path.relative(ROOT, absFile).replace(/\\/g, "/");
-  return rel.startsWith(".") ? rel : `./${rel}`;
+function toImportSpec(absFile) {
+  const realFile = realpathOrResolved(absFile);
+  const rel = path.relative(ROOT, realFile).replace(/\\/g, "/");
+  if (!path.isAbsolute(rel)) {
+    return rel.startsWith(".") ? rel : `./${rel}`;
+  }
+  return realFile.replace(/\\/g, "/");
+}
+
+export function resolveUserscriptModuleDirs({
+  env = process.env,
+  stateDir = resolveStateDir(env),
+  includeExternal = true,
+} = {}) {
+  const dirs = [MODULES_DIR];
+  if (includeExternal && env?.GEMINI_WATCH_NO_EXTERNAL_MODULES !== "1") {
+    const external = resolveExtraModuleDirs(
+      env?.GEMINI_WATCH_EXTRA_USERSCRIPT_MODULES,
+      path.join(stateDir, "modules", "userscript"),
+    );
+    for (const dir of external) {
+      if (pathKey(dir) !== pathKey(MODULES_DIR)) {
+        dirs.push(dir);
+      }
+    }
+  }
+  return dirs;
 }
 
 function readPackageVersion() {
@@ -20,26 +52,49 @@ function readPackageVersion() {
   return pkg.version || "1.0.0";
 }
 
-function discoverModules() {
-  if (!fs.existsSync(MODULES_DIR)) return [];
-  const entries = fs.readdirSync(MODULES_DIR, { withFileTypes: true });
-  const names = entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort((a, b) => a.localeCompare(b));
-
+export function discoverModules(moduleDirs = resolveUserscriptModuleDirs()) {
+  const dirs = Array.isArray(moduleDirs) ? moduleDirs : [moduleDirs];
   const discovered = [];
-  for (const name of names) {
-    const entryFile = path.join(MODULES_DIR, name, "index.mjs");
-    if (!fs.existsSync(entryFile)) continue;
-    const source = fs.readFileSync(entryFile, "utf8");
-    const fragMatch = /descriptionFragment\s*[:=]\s*["'`]([^"'`]+)["'`]/.exec(source);
-    discovered.push({
-      name,
-      entryFile,
-      descriptionFragment: fragMatch ? fragMatch[1].trim() : "",
-    });
+  const seenNames = new Set();
+
+  for (const dir of dirs) {
+    if (!dir || !fs.existsSync(dir)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const isExternal = pathKey(dir) !== pathKey(MODULES_DIR);
+    const names = entries
+      .filter(
+        (entry) => !entry.name.startsWith(".") && (entry.isDirectory() || entry.isSymbolicLink()),
+      )
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b));
+
+    for (const name of names) {
+      if (seenNames.has(name)) continue;
+      const modDir = path.join(dir, name);
+      const entryFile = path.join(modDir, "index.mjs");
+      try {
+        if (!fs.statSync(modDir).isDirectory()) continue;
+        if (!fs.statSync(entryFile).isFile()) continue;
+      } catch {
+        continue;
+      }
+      seenNames.add(name);
+      const source = fs.readFileSync(entryFile, "utf8");
+      const fragMatch = /descriptionFragment\s*[:=]\s*["'`]([^"'`]+)["'`]/.exec(source);
+      discovered.push({
+        name,
+        entryFile,
+        external: isExternal,
+        descriptionFragment: fragMatch ? fragMatch[1].trim() : "",
+      });
+    }
   }
+  discovered.sort((a, b) => a.name.localeCompare(b.name));
   return discovered;
 }
 
@@ -71,22 +126,25 @@ function buildBanner(version, modules) {
 
 function createVirtualEntryCode(version, modules) {
   const lines = [];
-  lines.push(`import { boot } from ${JSON.stringify(toPosixRelativeImport(CORE_ENTRY))};`);
+  lines.push(`import { boot } from ${JSON.stringify(toImportSpec(CORE_ENTRY))};`);
   modules.forEach((mod, idx) => {
-    lines.push(`import mod_${idx} from ${JSON.stringify(toPosixRelativeImport(mod.entryFile))};`);
+    lines.push(`import mod_${idx} from ${JSON.stringify(toImportSpec(mod.entryFile))};`);
   });
   const list = modules.map((_, idx) => `mod_${idx}`).join(", ");
   lines.push(`boot([${list}], { version: ${JSON.stringify(version)} });`);
   return lines.join("\n") + "\n";
 }
 
-async function main() {
+export async function buildUserscript({
+  outFile = DIST_FILE,
+  moduleDirs = resolveUserscriptModuleDirs(),
+} = {}) {
   const version = readPackageVersion();
-  const modules = discoverModules();
+  const modules = discoverModules(moduleDirs);
   const virtualCode = createVirtualEntryCode(version, modules);
   const banner = buildBanner(version, modules);
 
-  fs.mkdirSync(path.dirname(DIST_FILE), { recursive: true });
+  fs.mkdirSync(path.dirname(outFile), { recursive: true });
 
   const virtualEntryPlugin = {
     name: "gemini-watch-virtual-entry",
@@ -110,19 +168,30 @@ async function main() {
     platform: "browser",
     target: ["es2022"],
     charset: "utf8",
-    outfile: DIST_FILE,
+    outfile: outFile,
     banner: { js: banner },
     plugins: [virtualEntryPlugin],
     logLevel: "warning",
   });
 
-  const stat = fs.statSync(DIST_FILE);
+  const stat = fs.statSync(outFile);
+  return { outFile, size: stat.size, modules };
+}
+
+async function main() {
+  const res = await buildUserscript();
   console.log(
-    `Built ${path.relative(ROOT, DIST_FILE)} (${stat.size} bytes, ${modules.length} modules: ${modules.map((m) => m.name).join(", ")})`,
+    `Built ${path.relative(ROOT, res.outFile)} (${res.size} bytes, ${res.modules.length} modules: ${res.modules.map((m) => m.name).join(", ")})`,
   );
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  pathKey(realpathOrResolved(process.argv[1])) === pathKey(realpathOrResolved(ENTRY_PATH));
+
+if (isMainModule) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
