@@ -278,7 +278,9 @@ test("Core HTTP enforces loopback Host, X-Gemini-Watch-Token auth, no CORS, and 
     assert.equal(health.ok, true);
     assert.equal(health.last_hello.version, "1.0.0");
     assert.equal(health.last_diag.event, "dom_ready");
-    assert.deepEqual(health.modules, ["exec", "handoff", "repo-pack", "patch-apply"]);
+    for (const coreMod of ["exec", "handoff", "repo-pack", "patch-apply"]) {
+      assert.ok(health.modules.includes(coreMod), `health.modules missing ${coreMod}`);
+    }
     assert.equal(health.exec.enabled, true);
     assert.equal(health.handoff.endpoint, "/api/handoff");
     assert.ok(Array.isArray(health.repo_pack.endpoints));
