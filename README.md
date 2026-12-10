@@ -29,7 +29,8 @@ gemini-watch/
 │           ├── repo-pack/        # 打包仓库面板与自动切换任务模式
 │           ├── patch-apply/      # 应用 Patch 面板、拖拽校验与清理
 │           ├── handoff/          # 会话交接卡片与自动新开会话注入
-│           └── thinking-level/   # Alt+, / Alt+. 推理等级快捷键
+│           ├── thinking-level/   # Alt+, / Alt+. 推理等级快捷键
+│           └── quota/            # 5h/周额度监控（jSf9Qc RPC）与详情面板
 ├── systemd/gemini-watch-relay.service
 ├── install.sh
 └── test/

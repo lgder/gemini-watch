@@ -54,6 +54,7 @@ function buildBanner(version, modules) {
     "// @match        https://gemini.google.com/*",
     "// @grant        GM_xmlhttpRequest",
     "// @grant        GM_addStyle",
+    "// @grant        unsafeWindow",
     "// @connect      127.0.0.1",
     "// @updateURL    http://127.0.0.1:8710/gemini-watch.user.js",
     "// @downloadURL  http://127.0.0.1:8710/gemini-watch.user.js",

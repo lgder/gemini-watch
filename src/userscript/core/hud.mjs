@@ -756,6 +756,180 @@ export function ensureHudStyle() {
       width: 14px;
       height: 14px;
     }
+    #${HUD_ID} .gw-quota-dock {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-variant-numeric: tabular-nums;
+    }
+    #${HUD_ID} .gw-quota-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      flex: none;
+      background: #80868b;
+    }
+    #${HUD_ID} .gw-quota-ok {
+      color: #146c2e;
+    }
+    #${HUD_ID}.gw-dark .gw-quota-ok {
+      color: #81c995;
+    }
+    #${HUD_ID} .gw-quota-ok .gw-quota-dot,
+    #${HUD_ID} .gw-quota-fill-ok {
+      background: #1e8e3e;
+    }
+    #${HUD_ID}.gw-dark .gw-quota-ok .gw-quota-dot,
+    #${HUD_ID}.gw-dark .gw-quota-fill-ok {
+      background: #81c995;
+    }
+    #${HUD_ID} .gw-quota-warn {
+      color: #9a6700;
+    }
+    #${HUD_ID}.gw-dark .gw-quota-warn {
+      color: #fdd663;
+    }
+    #${HUD_ID} .gw-quota-warn .gw-quota-dot,
+    #${HUD_ID} .gw-quota-fill-warn {
+      background: #d97706;
+    }
+    #${HUD_ID}.gw-dark .gw-quota-warn .gw-quota-dot,
+    #${HUD_ID}.gw-dark .gw-quota-fill-warn {
+      background: #fdd663;
+    }
+    #${HUD_ID} .gw-quota-danger {
+      color: #b3261e;
+      font-weight: 600;
+    }
+    #${HUD_ID}.gw-dark .gw-quota-danger {
+      color: #f2b8b5;
+      font-weight: 600;
+    }
+    #${HUD_ID} .gw-quota-danger .gw-quota-dot,
+    #${HUD_ID} .gw-quota-fill-danger {
+      background: #b3261e;
+    }
+    #${HUD_ID}.gw-dark .gw-quota-danger .gw-quota-dot,
+    #${HUD_ID}.gw-dark .gw-quota-fill-danger {
+      background: #f2b8b5;
+    }
+    #${HUD_ID} .gw-quota-muted {
+      opacity: 0.68;
+    }
+    #${HUD_ID} .gw-quota-card {
+      width: min(340px, calc(100vw - 32px));
+    }
+    #${HUD_ID} .gw-quota-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    #${HUD_ID} .gw-quota-tier {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(11, 87, 208, 0.12);
+      color: #0b57d0;
+    }
+    #${HUD_ID}.gw-dark .gw-quota-tier {
+      background: rgba(168, 199, 250, 0.18);
+      color: #a8c7fa;
+    }
+    #${HUD_ID} .gw-quota-body {
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    #${HUD_ID} .gw-quota-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    #${HUD_ID} .gw-quota-row-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+    }
+    #${HUD_ID} .gw-quota-pct {
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    #${HUD_ID} .gw-quota-bar-track {
+      height: 6px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(31, 31, 31, 0.1);
+    }
+    #${HUD_ID}.gw-dark .gw-quota-bar-track {
+      background: rgba(255, 255, 255, 0.14);
+    }
+    #${HUD_ID} .gw-quota-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.2s ease;
+    }
+    #${HUD_ID} .gw-quota-reset {
+      font-size: 11px;
+      opacity: 0.78;
+      font-variant-numeric: tabular-nums;
+    }
+    #${HUD_ID} .gw-quota-credits {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 4px;
+      border-top: 1px solid rgba(31, 31, 31, 0.1);
+      font-size: 11.5px;
+    }
+    #${HUD_ID}.gw-dark .gw-quota-credits {
+      border-top-color: rgba(255, 255, 255, 0.12);
+    }
+    #${HUD_ID} .gw-quota-error {
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: rgba(179, 38, 30, 0.08);
+      color: #b3261e;
+      font-size: 11px;
+      word-break: break-word;
+    }
+    #${HUD_ID}.gw-dark .gw-quota-error {
+      background: rgba(242, 184, 181, 0.12);
+      color: #f2b8b5;
+    }
+    #${HUD_ID} .gw-quota-hint {
+      margin-top: 3px;
+      opacity: 0.85;
+      font-size: 10.5px;
+    }
+    #${HUD_ID} .gw-quota-foot {
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(31, 31, 31, 0.1);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    #${HUD_ID}.gw-dark .gw-quota-foot {
+      border-top-color: rgba(255, 255, 255, 0.12);
+    }
+    #${HUD_ID} .gw-quota-updated {
+      font-size: 11px;
+      opacity: 0.72;
+    }
+    #${HUD_ID} .gw-quota-foot-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    #${HUD_ID} .gw-quota-link {
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+    }
   `;
   if (typeof GM_addStyle === "function") {
     GM_addStyle(css);
@@ -879,11 +1053,7 @@ export function renderHud() {
   }
   hudRoot.className = isDarkPage() ? "gw-dark" : "";
 
-  const items = [...cardNodes];
-  if (panelNode) items.push(panelNode);
-  if (runningStatus) {
-    items.push(domEl("div", { className: "gw-status" }, runningStatus));
-  }
+  const items = [];
   if (toastState) {
     items.push(
       domEl(
@@ -893,6 +1063,11 @@ export function renderHud() {
       ),
     );
   }
+  if (runningStatus) {
+    items.push(domEl("div", { className: "gw-status" }, runningStatus));
+  }
+  items.push(...cardNodes);
+  if (panelNode) items.push(panelNode);
   if (dock) items.push(dock);
 
   let restoreInputCls = null;

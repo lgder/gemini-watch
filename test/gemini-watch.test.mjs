@@ -401,6 +401,13 @@ function createMockEnv(initialPath = "/app/conv123") {
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(fn);
     },
+    removeEventListener: (type, fn) => {
+      if (!docListeners.has(type)) return;
+      docListeners.set(
+        type,
+        docListeners.get(type).filter((item) => item !== fn),
+      );
+    },
     dispatchEvent: (event) => {
       for (const fn of docListeners.get(event.type) ?? []) {
         fn(event);
@@ -683,8 +690,46 @@ function createMockEnv(initialPath = "/app/conv123") {
     },
   };
 
+  const unsafeWin = {
+    WIZ_global_data: null,
+  };
+  const fetchRequests = [];
+  let fetchHandler = async () => ({
+    ok: false,
+    status: 404,
+    text: async () => "",
+  });
+  const activeTimeouts = new Set();
+  const activeIntervals = new Set();
+  const trackedSetTimeout = (fn, ms, ...args) => {
+    const id = setTimeout(() => {
+      activeTimeouts.delete(id);
+      fn(...args);
+    }, ms);
+    activeTimeouts.add(id);
+    return id;
+  };
+  const trackedClearTimeout = (id) => {
+    activeTimeouts.delete(id);
+    clearTimeout(id);
+  };
+  const trackedSetInterval = (fn, ms, ...args) => {
+    const id = setInterval(fn, ms, ...args);
+    activeIntervals.add(id);
+    return id;
+  };
+  const trackedClearInterval = (id) => {
+    activeIntervals.delete(id);
+    clearInterval(id);
+  };
+  const mockFetch = async (url, init = {}) => {
+    fetchRequests.push({ url: String(url), init });
+    return await fetchHandler(String(url), init);
+  };
+
   const sandbox = {
     window: win,
+    unsafeWindow: unsafeWin,
     document: doc,
     location: locationObj,
     navigator: {
@@ -701,16 +746,19 @@ function createMockEnv(initialPath = "/app/conv123") {
     ClipboardEvent: MockClipboardEvent,
     Event: MockEvent,
     URL,
+    URLSearchParams,
+    fetch: mockFetch,
+    cloneInto: (obj) => obj,
     TextDecoder,
     Uint8Array,
     ArrayBuffer,
     console: { info() {}, log() {}, warn() {}, error() {} },
     performance: { now: () => nowMs },
     getComputedStyle: () => ({ backgroundColor: "rgb(255, 255, 255)" }),
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
+    setTimeout: trackedSetTimeout,
+    clearTimeout: trackedClearTimeout,
+    setInterval: trackedSetInterval,
+    clearInterval: trackedClearInterval,
     localStorage: {
       getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
       setItem: (k, v) => localMap.set(k, String(v)),
@@ -824,6 +872,7 @@ function createMockEnv(initialPath = "/app/conv123") {
     MockElement,
     doc,
     win,
+    unsafeWin,
     body,
     head,
     locationObj,
@@ -837,10 +886,22 @@ function createMockEnv(initialPath = "/app/conv123") {
     advanceNow(ms) {
       nowMs += ms;
     },
+    fetchRequests,
+    setFetchHandler(fn) {
+      fetchHandler = fn;
+    },
     triggerStorage(key, newValue) {
       if (newValue === null) localMap.delete(key);
       else localMap.set(key, String(newValue));
       win.dispatchEvent({ type: "storage", key, newValue });
+    },
+    sandbox,
+    cleanup() {
+      capturedHooks?.disposeQuota?.();
+      for (const id of activeTimeouts) clearTimeout(id);
+      activeTimeouts.clear();
+      for (const id of activeIntervals) clearInterval(id);
+      activeIntervals.clear();
     },
   };
 }
@@ -853,6 +914,7 @@ test("构建产物头部元信息正确且源码与产物无历史耦合残留",
   assert.match(distCode, /@version\s+1\.0\.0/);
   assert.match(distCode, /@match\s+https:\/\/gemini\.google\.com\/\*/);
   assert.match(distCode, /@grant\s+GM_xmlhttpRequest/);
+  assert.match(distCode, /@grant\s+unsafeWindow/);
   assert.match(distCode, /@connect\s+127\.0\.0\.1/);
   assert.match(distCode, /@run-at\s+document-idle/);
 
@@ -863,6 +925,7 @@ test("构建产物头部元信息正确且源码与产物无历史耦合残留",
     "exec",
     "handoff",
     "patch-apply",
+    "quota",
     "repo-pack",
     "thinking-level",
   ]);
@@ -904,8 +967,9 @@ test("构建产物头部元信息正确且源码与产物无历史耦合残留",
   }
 });
 
-test("Core 回复完成检测、beforeReplySend 修改 meta、POST /api/replies 与 onReplyComplete", async () => {
+test("Core 回复完成检测、beforeReplySend 修改 meta、POST /api/replies 与 onReplyComplete", async (t) => {
   const env = createMockEnv("/app/conv999");
+  t.after(() => env.cleanup());
   const { MockElement, body, hooks, requests } = env;
 
   const hookOrder = [];
@@ -972,8 +1036,9 @@ test("Core 回复完成检测、beforeReplySend 修改 meta、POST /api/replies 
   assert.deepEqual(hookOrder, ["before", "complete:turn-42"]);
 });
 
-test("exec 模块：# run 解析、危险命令拦截、执行回填、超长附件与协议注入", async () => {
+test("exec 模块：# run 解析、危险命令拦截、执行回填、超长附件与协议注入", async (t) => {
   const env = createMockEnv("/app/conv123");
+  t.after(() => env.cleanup());
   const { hooks, requests } = env;
   const { editor, sendBtn } = env.addComposer({ withSendButton: true });
 
@@ -1299,4 +1364,313 @@ test("thinking-level 模块：Alt+, / Alt+. 快捷键切换并保持输入框焦
   assert.equal(downRes.ok, true);
   assert.equal(downRes.changed, true);
   assert.equal(downRes.to, "Medium");
+});
+
+test("quota 模块：jSf9Qc 解析、多账号前缀、HUD 渲染、单飞节流、账号切换与失败降级", async (t) => {
+  const env = createMockEnv("/u/2/app/conv42");
+  t.after(() => env.cleanup());
+  const { hooks, unsafeWin, doc, locationObj, fetchRequests } = env;
+
+  // 纯函数校验
+  assert.equal(hooks.extractAccountPrefix("/app/abc"), "");
+  assert.equal(hooks.extractAccountPrefix("/u/2/app/abc"), "/u/2");
+  assert.equal(hooks.extractAccountPrefix("/u/10"), "/u/10");
+  assert.equal(hooks.extractAccountPrefix("/u/2foo/app"), "");
+  assert.equal(hooks.getQuotaLevel(20), "ok");
+  assert.equal(hooks.getQuotaLevel(75), "warn");
+  assert.equal(hooks.getQuotaLevel(90), "danger");
+
+  const nowMs = Date.now();
+  const fiveResetSec = Math.floor((nowMs + 2 * 3600 * 1000) / 1000);
+  const weekResetSec = Math.floor((nowMs + 3 * 24 * 3600 * 1000) / 1000);
+  const makeBatchResp = ({ tier = 2, r5 = 0.424, rw = 0.18, credits = 120, s5 = fiveResetSec, sw = weekResetSec } = {}) => {
+    const inner = JSON.stringify([
+      tier,
+      [
+        [58, r5, 1, [[s5, 0]]],
+        [82, rw, 2, [[sw, 0]]],
+        ...(credits !== null ? [[credits, null, 3]] : []),
+      ],
+      false,
+      [[true]],
+    ]);
+    const outer = JSON.stringify([["wrb.fr", "jSf9Qc", inner, null, null, null, "generic"]]);
+    return `)]}'\n\n${outer.length}\n${outer}\n25\n[["e",4,null,null,123]]\n`;
+  };
+
+  // 解析异常边界
+  assert.equal(hooks.parseBatchExecuteResponse("").ok, false);
+  assert.equal(hooks.parseBatchExecuteResponse("<html>login</html>").reason, "html_response");
+  assert.equal(
+    hooks.parseBatchExecuteResponse(`)]}'\n${JSON.stringify([["wrb.fr", "jSf9Qc", null]])}`).reason,
+    "empty_payload",
+  );
+  assert.equal(
+    hooks.parseBatchExecuteResponse(`)]}'\n${JSON.stringify([["wrb.fr", "otherId", "[]"]])}`).reason,
+    "frame_not_found",
+  );
+
+  // 初始态无 WIZ_global_data 时短路报错并静默降级
+  const missingWizRes = await hooks.refreshQuota({ force: true, reason: "test_missing" });
+  assert.equal(missingWizRes.ok, false);
+  assert.equal(missingWizRes.reason, "missing_wiz_data");
+  assert.equal(fetchRequests.length, 0);
+  const dockMuted = doc.querySelector(".gw-quota-dock");
+  assert.ok(dockMuted);
+  assert.match(dockMuted.textContent, /Quota --/);
+
+  // 注入 unsafeWindow.WIZ_global_data 并模拟正常响应
+  unsafeWin.WIZ_global_data = {
+    SNlM0e: "xsrf-token-abc",
+    cfb2h: "boq_assistant-bard-web-server_20261210",
+    FdrFJe: "1234567890",
+    TuX5cc: "zh-CN",
+  };
+  let nextResp = () => ({ ok: true, status: 200, text: async () => makeBatchResp() });
+  env.setFetchHandler(async () => nextResp());
+
+  // 并发调用应单飞去重
+  const [r1, r2] = await Promise.all([
+    hooks.refreshQuota({ force: true, reason: "manual_1" }),
+    hooks.refreshQuota({ force: true, reason: "manual_2" }),
+  ]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(fetchRequests.length, 1);
+  assert.match(fetchRequests[0].url, /^\/u\/2\/_\/BardChatUi\/data\/batchexecute\?/);
+  assert.match(fetchRequests[0].url, /rpcids=jSf9Qc/);
+  assert.match(fetchRequests[0].url, /source-path=%2Fu%2F2%2Fusage/);
+  assert.match(fetchRequests[0].init.body, /at=xsrf-token-abc/);
+
+  // Dock 紧凑摘要与折叠态状态（格式：42% 2h HH:MM · W 18%）
+  const expectedFiveClock = hooks.formatResetClock(fiveResetSec * 1000);
+  const dockOk = doc.querySelector(".gw-quota-dock");
+  assert.equal(dockOk.textContent, `42% 2h ${expectedFiveClock} · W 18%`);
+  assert.ok(dockOk.classList.contains("gw-quota-ok"));
+
+  // 点击 Dock 展开详情面板
+  dockOk.click();
+  assert.equal(hooks.isPanelOpen("quota"), true);
+  const card = doc.querySelector(".gw-quota-card");
+  assert.ok(card);
+  assert.match(card.textContent, /Pro/);
+  assert.match(card.textContent, /120/);
+  const fills = card.querySelectorAll(".gw-quota-bar-fill");
+  assert.equal(fills.length, 2);
+  assert.equal(fills[0].getAttribute("style"), "width:42%");
+  assert.equal(fills[0].getAttribute("data-percent"), "42");
+  const usageLink = card.querySelector("a.gw-quota-link");
+  assert.equal(usageLink.getAttribute("href"), "/u/2/usage");
+
+  // 节流期内自动刷新被节流，手动刷新可绕过
+  const throttled = await hooks.refreshQuota({ force: false, reason: "auto" });
+  assert.equal(throttled.throttled, true);
+  assert.equal(fetchRequests.length, 1);
+
+  // 高水位变红 + 失败时保留旧缓存并加 !
+  nextResp = () => ({ ok: true, status: 200, text: async () => makeBatchResp({ r5: 0.92, rw: 0.4 }) });
+  const highRes = await hooks.refreshQuota({ force: true, reason: "manual_high" });
+  assert.equal(highRes.ok, true);
+  assert.ok(doc.querySelector(".gw-quota-dock").classList.contains("gw-quota-danger"));
+
+  nextResp = () => ({ ok: false, status: 500, text: async () => "err" });
+  const errRes = await hooks.refreshQuota({ force: true, reason: "manual_err" });
+  assert.equal(errRes.ok, false);
+  assert.equal(doc.querySelector(".gw-quota-dock").textContent, `92% 2h ${expectedFiveClock} · W 40% !`);
+  assert.match(doc.querySelector(".gw-quota-card").textContent, /HTTP 500/);
+
+  // 离开 /app 路由时自动关闭面板
+  locationObj.assign("https://gemini.google.com/u/2/usage");
+  hooks.scan();
+  assert.equal(hooks.isPanelOpen("quota"), false);
+
+  // 切换账号前缀（/u/2 -> /u/0）时丢弃在途过期响应
+  const slowResolvers = [];
+  env.setFetchHandler(
+    () =>
+      new Promise((resolve) => {
+        slowResolvers.push(resolve);
+      }),
+  );
+  locationObj.assign("https://gemini.google.com/u/2/app/conv42");
+  hooks.scan();
+  const slowPromise = hooks.refreshQuota({ force: true, reason: "slow_u2" });
+  locationObj.assign("https://gemini.google.com/u/0/app/conv99");
+  hooks.scan();
+  assert.ok(slowResolvers.length >= 1);
+  slowResolvers[0]({ ok: true, status: 200, text: async () => makeBatchResp({ r5: 0.11, rw: 0.12 }) });
+  const slowResult = await slowPromise;
+  assert.equal(slowResult.stale, true);
+  // 也释放切账号后自动触发的 u/0 请求，避免未决 Promise 残留
+  for (const r of slowResolvers.slice(1)) {
+    r({ ok: true, status: 200, text: async () => makeBatchResp({ r5: 0.05, rw: 0.05 }) });
+  }
+});
+
+test("quota 模块边界：null 比例拦截、Xray pageFetch 不双发、5h 时钟漂移重试、visibilitychange 与在途补刷", async (t) => {
+  const env = createMockEnv("/app/conv88");
+  t.after(() => env.cleanup());
+  const { hooks, unsafeWin, doc, fetchRequests, sandbox } = env;
+
+  // 1. row[1] 为 null 或 "" 不得静默解析为 0%
+  const nullRatioInner = JSON.stringify([2, [[10, null, 1, [[1800000000, 0]]], [20, "", 2, [[1800000000, 0]]]]]);
+  const nullRatioResp = `)]}'\n${JSON.stringify([["wrb.fr", "jSf9Qc", nullRatioInner]])}`;
+  assert.equal(hooks.parseBatchExecuteResponse(nullRatioResp).ok, false);
+  assert.equal(hooks.parseBatchExecuteResponse(nullRatioResp).reason, "empty_quota_rows");
+
+  unsafeWin.WIZ_global_data = {
+    SNlM0e: "tok-edge",
+    cfb2h: "bl-1",
+    FdrFJe: "sid-1",
+    TuX5cc: "zh-CN",
+  };
+
+  // 2. pageWin.fetch 网络失败不得回退到 globalThis.fetch 双发 POST
+  let pageFetchCalls = 0;
+  unsafeWin.fetch = async () => {
+    pageFetchCalls += 1;
+    throw new Error("network_down");
+  };
+  const netFail = await hooks.refreshQuota({ force: true, reason: "manual_netfail" });
+  assert.equal(netFail.ok, false);
+  assert.equal(netFail.reason, "network_error");
+  assert.equal(pageFetchCalls, 1);
+  assert.equal(fetchRequests.length, 0, "网络异常不应回退到沙箱 fetch 重复 POST");
+
+  // 3. cloneInto 同步抛 Xray 异常时应正确回退到 globalThis.fetch
+  sandbox.cloneInto = () => {
+    throw new Error("Permission denied");
+  };
+  const nowMs = Date.now();
+  const makeResp = (s5, sw, r5 = 0.5, rw = 0.2) => {
+    const inner = JSON.stringify([
+      2,
+      [
+        [50, r5, 1, [[s5, 0]]],
+        [80, rw, 2, [[sw, 0]]],
+      ],
+    ]);
+    return `)]}'\n${JSON.stringify([["wrb.fr", "jSf9Qc", inner]])}`;
+  };
+
+  // P0: 5h 已过期但 weekly 在未来时，必须进入 clockSkewRetried=true 而不是被 weekly 短路
+  const past5hSec = Math.floor((nowMs - 10_000) / 1000);
+  const futureWeekSec = Math.floor((nowMs + 5 * 24 * 3600 * 1000) / 1000);
+  env.setFetchHandler(async () => ({
+    ok: true,
+    status: 200,
+    text: async () => makeResp(past5hSec, futureWeekSec, 0.88, 0.25),
+  }));
+  const skewRes = await hooks.refreshQuota({ force: true, reason: "manual_skew" });
+  assert.equal(skewRes.ok, true);
+  assert.equal(fetchRequests.length, 1);
+  assert.equal(hooks.getQuotaState().clockSkewRetried, true);
+
+  // 4. 在途单飞期间收到 reset 触发，释放后应自动补刷一次
+  const resolvers = [];
+  env.setFetchHandler(
+    () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve);
+      }),
+  );
+  const p1 = hooks.refreshQuota({ force: true, reason: "manual_inflight" });
+  const p2 = hooks.refreshQuota({ force: true, reason: "reset" });
+  assert.equal(p1, p2);
+  assert.equal(resolvers.length, 1);
+  const future5hSec = Math.floor((nowMs + 3600 * 1000) / 1000);
+  resolvers[0]({ ok: true, status: 200, text: async () => makeResp(future5hSec, futureWeekSec, 0.6, 0.25) });
+  await p1;
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(resolvers.length, 2, "在途期间的 reset 应触发一次 follow-up 补刷");
+  resolvers[1]({ ok: true, status: 200, text: async () => makeResp(future5hSec, futureWeekSec, 0.05, 0.25) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hooks.getQuotaState().data.fiveHour.usedPercent, 5);
+
+  // 5. visibilitychange 切回前台时若 lastSuccessAt >= stalePastSec 不应误刷死循环
+  const stalePastSec = Math.floor((Date.now() - 20_000) / 1000);
+  env.setFetchHandler(async () => ({
+    ok: true,
+    status: 200,
+    text: async () => makeResp(stalePastSec, futureWeekSec, 0.99, 0.25),
+  }));
+  await hooks.refreshQuota({ force: true, reason: "manual_before_hide" });
+  const countAfterBeforeHide = fetchRequests.length;
+  doc.hidden = true;
+  doc.hidden = false;
+  doc.dispatchEvent({ type: "visibilitychange" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchRequests.length, countAfterBeforeHide);
+});
+
+test("HUD 布局顺序：通知条（gw-toast / gw-status）位于面板上方，避免面板上下抖动", (t) => {
+  const env = createMockEnv("/app/conv123");
+  t.after(() => env.cleanup());
+  const { hooks, doc } = env;
+
+  hooks.openPanel("patch-apply");
+  hooks.setRunningStatus("正在执行 # run (1/1)…");
+  hooks.showToast("gemini-watch: make all 通过 (6.1s)", 0);
+
+  const hud = doc.getElementById("gemini-watch-hud");
+  assert.ok(hud);
+  const classes = hud.children.map((el) => el.className);
+  const toastIdx = classes.findIndex((c) => c.includes("gw-toast"));
+  const statusIdx = classes.findIndex((c) => c.includes("gw-status"));
+  const panelIdx = classes.findIndex((c) => c.includes("gw-patch-card"));
+  const dockIdx = classes.findIndex((c) => c.includes("gw-dock"));
+
+  assert.notEqual(toastIdx, -1);
+  assert.notEqual(statusIdx, -1);
+  assert.notEqual(panelIdx, -1);
+  assert.notEqual(dockIdx, -1);
+  assert.ok(toastIdx < panelIdx, "gw-toast 必须位于面板上方");
+  assert.ok(statusIdx < panelIdx, "gw-status 必须位于面板上方");
+  assert.ok(panelIdx < dockIdx, "面板必须位于 Dock 上方");
+});
+
+test("quota 紧凑摘要格式：27% 1h47m HH:MM · W 8% 与边界情况", (t) => {
+  const env = createMockEnv("/app/conv123");
+  t.after(() => env.cleanup());
+  const { hooks } = env;
+
+  const target = new Date(2026, 11, 10, 19, 29, 0, 0);
+  const now1h47m = target.getTime() - (1 * 60 + 47) * 60 * 1000;
+  assert.equal(hooks.formatCompactCountdown(target.getTime(), now1h47m), "1h47m");
+  assert.equal(hooks.formatResetClock(target.getTime()), "19:29");
+  assert.equal(
+    hooks.formatCompactSummary(
+      {
+        fiveHour: { usedPercent: 27, resetAtMs: target.getTime() },
+        weekly: { usedPercent: 8, resetAtMs: target.getTime() + 86400_000 },
+      },
+      now1h47m,
+    ),
+    "27% 1h47m 19:29 · W 8%",
+  );
+
+  // 整小时、不足 1 小时、已到点与无重置时间
+  assert.equal(hooks.formatCompactCountdown(target.getTime(), target.getTime() - 2 * 3600 * 1000), "2h");
+  assert.equal(hooks.formatCompactCountdown(target.getTime(), target.getTime() - 45 * 60 * 1000), "45m");
+  assert.equal(hooks.formatCompactCountdown(target.getTime(), target.getTime() + 5_000), "0m");
+  assert.equal(
+    hooks.formatCompactSummary(
+      {
+        fiveHour: { usedPercent: 27, resetAtMs: null },
+        weekly: { usedPercent: 8, resetAtMs: null },
+      },
+      now1h47m,
+    ),
+    "27% · W 8%",
+  );
+  assert.equal(
+    hooks.formatCompactSummary(
+      {
+        fiveHour: null,
+        weekly: { usedPercent: 8, resetAtMs: null },
+      },
+      now1h47m,
+    ),
+    "W 8%",
+  );
 });

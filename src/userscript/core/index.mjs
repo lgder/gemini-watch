@@ -57,6 +57,8 @@ export function boot(modules = [], { version = "1.0.0" } = {}) {
     onBeforeReplySend: observer.onBeforeReplySend,
     onReplyComplete: observer.onReplyComplete,
     renderHud: hud.renderHud,
+    showToast: hud.showToast,
+    setRunningStatus: hud.setRunningStatus,
     openPanel: hud.openPanel,
     closePanel: hud.closePanel,
     togglePanel: hud.togglePanel,
