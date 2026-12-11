@@ -200,3 +200,7 @@ pnpm run all                # lint + build + test
 pnpm run install-service    # 安装/重启后台服务（支持 --dry-run / --migrate / --no-build / --autostart / --no-autostart；Windows 默认不开机自启）
 pnpm run uninstall-service  # 卸载后台服务（保留状态数据）
 ```
+
+## 开源协议
+
+本项目采用 [CC BY-NC-SA 4.0（署名-非商业性使用-相同方式共享 4.0 国际）](LICENSE) 开源协议。
