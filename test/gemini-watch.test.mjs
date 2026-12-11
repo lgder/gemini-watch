@@ -1819,8 +1819,14 @@ test("backends 模块：多端口管理、按会话独立绑定、Token 隔离�
   const env = createMockEnv("/app/convA");
   const { hooks, responders, requests, doc, locationObj } = env;
   try {
-    responders["8710:GET /api/token"] = () => ({ status: 200, json: { ok: true, token: "tok-8710" } });
-    responders["8711:GET /api/token"] = () => ({ status: 200, json: { ok: true, token: "tok-8711" } });
+    responders["8710:GET /api/token"] = () => ({
+      status: 200,
+      json: { ok: true, token: "tok-8710" },
+    });
+    responders["8711:GET /api/token"] = () => ({
+      status: 200,
+      json: { ok: true, token: "tok-8711" },
+    });
     responders["8710:GET /health"] = () => ({
       status: 200,
       json: { ok: true, port: 8710, hostname: "arch-local", platform: "linux", label: "本地" },
@@ -1834,13 +1840,22 @@ test("backends 模块：多端口管理、按会话独立绑定、Token 隔离�
       status: 200,
       json: {
         ok: true,
-        groups: [{ title: "远端", items: [{ name: "remote-app", path: "~/remote-app", exists: true }] }],
+        groups: [
+          { title: "远端", items: [{ name: "remote-app", path: "~/remote-app", exists: true }] },
+        ],
         items: [{ name: "remote-app", path: "~/remote-app", exists: true }],
       },
     });
     responders["8711:POST /api/exec"] = () => ({
       status: 200,
-      json: { ok: true, exit_code: 0, duration_ms: 12, cwd: "/srv/app", stdout: "from-8711\n", stderr: "" },
+      json: {
+        ok: true,
+        exit_code: 0,
+        duration_ms: 12,
+        cwd: "/srv/app",
+        stdout: "from-8711\n",
+        stderr: "",
+      },
     });
 
     // 1. 初始默认 8710，不能删除最后一个后端
@@ -1870,14 +1885,24 @@ test("backends 模块：多端口管理、按会话独立绑定、Token 隔离�
     hooks.togglePackPanel();
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(
-      requests.some((r) => r.port === 8710 && r.path === "/api/repos" && r.headers["X-Gemini-Watch-Token"] === "tok-8710"),
+      requests.some(
+        (r) =>
+          r.port === 8710 &&
+          r.path === "/api/repos" &&
+          r.headers["X-Gemini-Watch-Token"] === "tok-8710",
+      ),
     );
 
     assert.equal(hooks.selectBackendForCurrentConversation(8711).ok, true);
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(hooks.getActivePort(), 8711);
     assert.ok(
-      requests.some((r) => r.port === 8711 && r.path === "/api/repos" && r.headers["X-Gemini-Watch-Token"] === "tok-8711"),
+      requests.some(
+        (r) =>
+          r.port === 8711 &&
+          r.path === "/api/repos" &&
+          r.headers["X-Gemini-Watch-Token"] === "tok-8711",
+      ),
     );
     assert.ok(requests.some((r) => r.port === 8711 && r.path === "/api/hello"));
     assert.equal(hooks.getPackState().items[0]?.name, "remote-app");
@@ -1905,7 +1930,12 @@ test("backends 模块：多端口管理、按会话独立绑定、Token 隔离�
     // 7. 多后端下执行 # run：请求发往 8711，且回退卡片标题标注目标后端
     await hooks.executeRunBlocks("```bash\n# run\necho hi\n```", "convNew", "turn-multi-1");
     assert.ok(
-      requests.some((r) => r.port === 8711 && r.path === "/api/exec" && r.headers["X-Gemini-Watch-Token"] === "tok-8711"),
+      requests.some(
+        (r) =>
+          r.port === 8711 &&
+          r.path === "/api/exec" &&
+          r.headers["X-Gemini-Watch-Token"] === "tok-8711",
+      ),
     );
     const hud = doc.getElementById("gemini-watch-hud");
     assert.match(hud.textContent, /云主机:8711/);
@@ -1945,7 +1975,12 @@ test("backends 边界回归：异步竞态不串台、401 单端口刷新、端�
             status: 200,
             json: {
               ok: true,
-              groups: [{ title: "8710", items: [{ name: "stale-8710", path: "~/stale-8710", exists: true }] }],
+              groups: [
+                {
+                  title: "8710",
+                  items: [{ name: "stale-8710", path: "~/stale-8710", exists: true }],
+                },
+              ],
               items: [{ name: "stale-8710", path: "~/stale-8710", exists: true }],
             },
           });
@@ -1959,7 +1994,9 @@ test("backends 边界回归：异步竞态不串台、401 单端口刷新、端�
         status: 200,
         json: {
           ok: true,
-          groups: [{ title: "8711", items: [{ name: "fresh-8711", path: "~/fresh-8711", exists: true }] }],
+          groups: [
+            { title: "8711", items: [{ name: "fresh-8711", path: "~/fresh-8711", exists: true }] },
+          ],
           items: [{ name: "fresh-8711", path: "~/fresh-8711", exists: true }],
         },
       };
@@ -2000,7 +2037,10 @@ test("backends 边界回归：异步竞态不串台、401 单端口刷新、端�
 
     // 3. 编辑端口 8711 -> 8715 自动迁移当前会话绑定与默认端口
     assert.equal(hooks.setDefaultBackend(8711).ok, true);
-    assert.equal(hooks.upsertBackend({ originalPort: 8711, port: 8715, name: "新云主机" }).ok, true);
+    assert.equal(
+      hooks.upsertBackend({ originalPort: 8711, port: 8715, name: "新云主机" }).ok,
+      true,
+    );
     assert.equal(hooks.getActivePort(), 8715);
     assert.equal(hooks.getBackendsState().defaultPort, 8715);
     assert.equal(hooks.getBackendsState().boundPort, 8715);
@@ -2018,4 +2058,213 @@ test("backends 边界回归：异步竞态不串台、401 单端口刷新、端�
   } finally {
     env.cleanup();
   }
+});
+
+test("exec 补检：SPA 切回会话、切回标签页/聚焦、冷启动与持久化去重及安全护栏", async (t) => {
+  const env = createMockEnv("/app/convB");
+  t.after(() => env.cleanup());
+  const { MockElement, body, doc, win, locationObj, hooks, requests, localMap, mutationObservers } =
+    env;
+
+  const triggerMutations = () => {
+    for (const obs of mutationObservers) {
+      if (obs.active) obs.cb([]);
+    }
+  };
+
+  const makeModelResponse = (
+    turnId,
+    codeText,
+    { busy = "false", withCopy = true, withError = false } = {},
+  ) => {
+    const modelResp = new MockElement("model-response");
+    const respContent = new MockElement("model-response-content");
+    const msgContent = new MockElement("message-content");
+    const panel = new MockElement("div");
+    panel.className = "markdown-main-panel";
+    panel.setAttribute("id", `model-response-message-content${turnId}`);
+    panel.setAttribute("aria-busy", busy);
+    const pre = new MockElement("pre");
+    const code = new MockElement("code");
+    code.className = "language-bash";
+    code.appendChild(doc.createTextNode(codeText));
+    pre.appendChild(code);
+    panel.appendChild(pre);
+    msgContent.appendChild(panel);
+    respContent.appendChild(msgContent);
+    modelResp.appendChild(respContent);
+    if (withCopy) {
+      const actions = new MockElement("message-actions");
+      const copyWrap = new MockElement("copy-button");
+      const copyBtn = new MockElement("button");
+      copyWrap.appendChild(copyBtn);
+      actions.appendChild(copyWrap);
+      modelResp.appendChild(actions);
+    }
+    if (withError) {
+      const errNode = new MockElement("response-error");
+      errNode.textContent = "Something went wrong";
+      modelResp.appendChild(errNode);
+    }
+    return modelResp;
+  };
+
+  const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitFor = async (fn, timeoutMs = 400) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (fn()) return true;
+      await waitMs(10);
+    }
+    return Boolean(fn());
+  };
+
+  const { editor, sendBtn } = env.addComposer();
+  const chatWin = new MockElement("chat-window");
+  body.appendChild(chatWin);
+
+  // 先在 convB 观察到已有 turn-B1（普通输出），记录 lastObservedTurnId
+  chatWin.appendChild(makeModelResponse("turn-B1", "# run\necho stale-from-B"));
+  triggerMutations();
+
+  // 1. SPA 切回 convA：切换瞬间 DOM 仍残留 convB 的 turn-B1，不应误把 turn-B1 当成 convA 执行
+  locationObj.assign("/app/convA");
+  hooks.scan(); // 触发 onRouteChange("/app/convA")
+  await waitMs(35);
+  assert.equal(
+    requests.filter((r) => r.path === "/api/exec").length,
+    0,
+    "切换瞬间残留的旧会话 DOM 不应被误执行",
+  );
+
+  // 模拟 Angular 异步渲染出 convA 的最新回复 turn-A1（带 #run）
+  chatWin.replaceChildren(makeModelResponse("turn-A1", "# run\necho from-convA"));
+  triggerMutations();
+  await waitFor(() => sendBtn.clicked === 1);
+
+  const execReqs1 = requests.filter((r) => r.path === "/api/exec");
+  assert.equal(execReqs1.length, 1);
+  assert.equal(execReqs1[0].body.conversation_id, "convA");
+  assert.equal(execReqs1[0].body.turn_id, "turn-A1");
+  assert.equal(execReqs1[0].body.command, "echo from-convA");
+  assert.equal(sendBtn.clicked, 1);
+  // 补检只触发 exec，不重复触发 POST /api/replies 通知管线
+  assert.equal(requests.filter((r) => r.path === "/api/replies").length, 0);
+  // 已持久化到 localStorage
+  const persisted = JSON.parse(localMap.get(hooks.EXEC_HANDLED_STORAGE_KEY) || "[]");
+  assert.equal(persisted.length, 1);
+
+  // 清空输入框，模拟再次切离并切回 convA：持久化去重生效，不重复执行
+  editor.textContent = "";
+  locationObj.assign("/app/convB");
+  hooks.scan();
+  locationObj.assign("/app/convA");
+  hooks.scan();
+  await waitMs(40);
+  assert.equal(requests.filter((r) => r.path === "/api/exec").length, 1);
+
+  // 2. 后台标签页期间出现新回复 turn-A2，切回可见（visibilitychange）后自动补检执行
+  doc.hidden = true;
+  doc.visibilityState = "hidden";
+  chatWin.appendChild(makeModelResponse("turn-A2", "# run\necho after-visibility"));
+  triggerMutations();
+  await waitMs(30);
+  assert.equal(requests.filter((r) => r.path === "/api/exec").length, 1);
+
+  doc.hidden = false;
+  doc.visibilityState = "visible";
+  doc.dispatchEvent({ type: "visibilitychange" });
+  await waitFor(() => requests.filter((r) => r.path === "/api/exec").length === 2);
+  const execReqs2 = requests.filter((r) => r.path === "/api/exec");
+  assert.equal(execReqs2.length, 2);
+  assert.equal(execReqs2[1].body.turn_id, "turn-A2");
+
+  // 3. 窗口重新聚焦（window.focus）触发补检执行 turn-A3
+  editor.textContent = "";
+  chatWin.appendChild(makeModelResponse("turn-A3", "# run\necho after-focus"));
+  win.dispatchEvent({ type: "focus" });
+  await waitFor(() => requests.filter((r) => r.path === "/api/exec").length === 3);
+  const execReqs3 = requests.filter((r) => r.path === "/api/exec");
+  assert.equal(execReqs3.length, 3);
+  assert.equal(execReqs3[2].body.turn_id, "turn-A3");
+
+  // 4. 安全护栏：最新回复后面已有 user-query 时不执行
+  editor.textContent = "";
+  chatWin.appendChild(makeModelResponse("turn-A4", "# run\necho behind-user-query"));
+  const userQuery = new MockElement("user-query");
+  userQuery.textContent = "我已手动接管";
+  chatWin.appendChild(userQuery);
+  win.dispatchEvent({ type: "focus" });
+  await waitMs(40);
+  assert.equal(requests.filter((r) => r.path === "/api/exec").length, 3);
+
+  // 5. 安全护栏：存在错误节点或用户点击 Stop 取消的轮次不执行
+  chatWin.replaceChildren(makeModelResponse("turn-A5", "# run\necho errored", { withError: true }));
+  win.dispatchEvent({ type: "focus" });
+  await waitMs(40);
+  assert.equal(requests.filter((r) => r.path === "/api/exec").length, 3);
+
+  const stopBtn = new MockElement("button");
+  stopBtn.setAttribute("aria-label", "Stop response");
+  body.appendChild(stopBtn);
+  chatWin.replaceChildren(
+    makeModelResponse("turn-A6", "# run\necho cancelled", { busy: "true", withCopy: false }),
+  );
+  doc.dispatchEvent({ type: "click", target: stopBtn });
+  stopBtn.remove();
+  chatWin.replaceChildren(makeModelResponse("turn-A6", "# run\necho cancelled"));
+  win.dispatchEvent({ type: "focus" });
+  await waitMs(40);
+  assert.equal(requests.filter((r) => r.path === "/api/exec").length, 3);
+
+  // 6. 新开/刷新页面（新实例 + 复用持久化 localStorage）：已执行 turn-A1 不重跑，未执行 turn-A7 自动执行
+  const envReload = createMockEnv("/app/convA");
+  t.after(() => envReload.cleanup());
+  envReload.localMap.set(
+    envReload.hooks.EXEC_HANDLED_STORAGE_KEY,
+    localMap.get(hooks.EXEC_HANDLED_STORAGE_KEY),
+  );
+  envReload.addComposer();
+  const reloadChat = new envReload.MockElement("chat-window");
+  envReload.body.appendChild(reloadChat);
+  const buildReloadResp = (tid, codeText) => {
+    const mr = new envReload.MockElement("model-response");
+    const rc = new envReload.MockElement("model-response-content");
+    const mc = new envReload.MockElement("message-content");
+    const panel = new envReload.MockElement("div");
+    panel.className = "markdown-main-panel";
+    panel.setAttribute("id", `model-response-message-content${tid}`);
+    panel.setAttribute("aria-busy", "false");
+    const pre = new envReload.MockElement("pre");
+    const code = new envReload.MockElement("code");
+    code.className = "language-bash";
+    code.appendChild(envReload.doc.createTextNode(codeText));
+    pre.appendChild(code);
+    panel.appendChild(pre);
+    mc.appendChild(panel);
+    rc.appendChild(mc);
+    mr.appendChild(rc);
+    const actions = new envReload.MockElement("message-actions");
+    const copyWrap = new envReload.MockElement("copy-button");
+    copyWrap.appendChild(new envReload.MockElement("button"));
+    actions.appendChild(copyWrap);
+    mr.appendChild(actions);
+    return mr;
+  };
+
+  reloadChat.replaceChildren(buildReloadResp("turn-A1", "# run\necho from-convA"));
+  envReload.hooks.initExec();
+  await waitMs(40);
+  assert.equal(
+    envReload.requests.filter((r) => r.path === "/api/exec").length,
+    0,
+    "刷新后已执行过的 turn-A1 应被 localStorage 去重拦截",
+  );
+
+  reloadChat.replaceChildren(buildReloadResp("turn-A7", "# run\necho fresh-on-load"));
+  envReload.hooks.initExec();
+  await waitFor(() => envReload.requests.filter((r) => r.path === "/api/exec").length === 1);
+  const reloadExecs = envReload.requests.filter((r) => r.path === "/api/exec");
+  assert.equal(reloadExecs.length, 1);
+  assert.equal(reloadExecs[0].body.turn_id, "turn-A7");
 });

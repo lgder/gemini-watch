@@ -6,6 +6,12 @@ const EXEC_MAX_TIMEOUT_MS = 120000;
 const AUTO_SEND_DELAY_MIN_MS = 1500;
 const AUTO_SEND_DELAY_MAX_MS = 4000;
 const FALLBACK_STORAGE_KEY = "gemini_watch_pending_fallback";
+const EXEC_HANDLED_STORAGE_KEY = "gemini_watch_exec_handled_v1";
+const EXEC_HANDLED_MAX_ENTRIES = 500;
+const CATCHUP_SETTLE_MS = 350;
+const CATCHUP_TEST_SETTLE_MS = 10;
+const CATCHUP_MAX_WAIT_MS = 8000;
+const CATCHUP_DEBOUNCE_CAP_MS = 1000;
 
 const DANGER_PATTERNS = [
   {
@@ -38,7 +44,10 @@ const DANGER_PATTERNS = [
     re: /(?:downloadstring\s*\(|\[scriptblock\]::create\s*\(|\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-(?:ec|e|en|enc|encodedcommand)\b)/i,
   },
   { name: "win-uac-elevate", re: /\b(?:start-process|saps|start)\b[^\n]*\s-verb\s+runas\b/i },
-  { name: "win-reg-hklm", re: /\b(?:reg\s+delete|remove-item)\b[^\n]*\b(?:hklm|hkey_local_machine)\b/i },
+  {
+    name: "win-reg-hklm",
+    re: /\b(?:reg\s+delete|remove-item)\b[^\n]*\b(?:hklm|hkey_local_machine)\b/i,
+  },
   { name: "sudo", re: /(?:^|[\s;|&("'])sudo(?:\s|$)/ },
 ];
 
@@ -48,17 +57,22 @@ export default {
   descriptionFragment: "# run（含 cwd）本机命令执行、失败兜底与协议注入",
 
   register(ctx) {
+    const { dom, composer, relay, showToast, renderHud, reportDiag, setRunningStatus, withBusy } =
+      ctx;
     const {
-      dom,
-      composer,
-      relay,
-      showToast,
-      renderHud,
-      reportDiag,
-      setRunningStatus,
-      withBusy,
-    } = ctx;
-    const { copyText, currentRouteInfo, domEl, hashText, normalizeWs } = dom;
+      BODY,
+      COPY,
+      RESPONSE,
+      RESPONSE_ERROR,
+      STOP,
+      USER_QUERY,
+      copyText,
+      currentRouteInfo,
+      domEl,
+      hashText,
+      normalizeWs,
+    } = dom;
+    const { markdownOf } = ctx.markdown;
     const {
       attachTextAsFileToComposer,
       captureComposerCaret,
@@ -71,6 +85,55 @@ export default {
     let execConversationId = null;
     let execCountInConversation = 0;
     const fallbackCards = [];
+    let lastRouteConvId = currentRouteInfo().conversationId;
+    let lastObservedTurnId = "";
+    let pendingCatchup = null;
+
+    function readPersistedHandled() {
+      try {
+        if (typeof localStorage === "undefined") return [];
+        const raw = localStorage.getItem(EXEC_HANDLED_STORAGE_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string" && x) : [];
+      } catch {
+        return [];
+      }
+    }
+
+    function syncHandledFromStorage() {
+      for (const key of readPersistedHandled()) {
+        execHandled.add(key);
+      }
+    }
+
+    function hasExecHandled(key) {
+      if (execHandled.has(key)) return true;
+      syncHandledFromStorage();
+      return execHandled.has(key);
+    }
+
+    function markExecHandled(key) {
+      const merged = new Set(readPersistedHandled());
+      for (const existing of execHandled) merged.add(existing);
+      merged.delete(key);
+      merged.add(key);
+      const trimmed = [...merged].slice(-EXEC_HANDLED_MAX_ENTRIES);
+      execHandled.clear();
+      for (const item of trimmed) execHandled.add(item);
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(EXEC_HANDLED_STORAGE_KEY, JSON.stringify(trimmed));
+        }
+      } catch {
+        /* 忽略 localStorage 写入失败 */
+      }
+    }
+
+    function makeBlockKey(turnId, index, block) {
+      const blockTimeoutMs = block.timeoutMs ?? EXEC_TIMEOUT_MS;
+      return `${turnId}:${index}:${hashText(`${block.cwd ?? ""}\n${blockTimeoutMs}\n${block.command}`)}`;
+    }
 
     function firstDangerPattern(command) {
       const raw = String(command ?? "");
@@ -185,7 +248,9 @@ export default {
           .trim();
         const cmdPreview = cmdOneLine.length > 100 ? `${cmdOneLine.slice(0, 99)}…` : cmdOneLine;
         const cwdPart = info.cwd ? ` · cwd=${info.cwd}` : "";
-        lines.push(`- [${idx + 1}/${blocks.length}] ${info.status}${cwdPart} · \`$ ${cmdPreview}\``);
+        lines.push(
+          `- [${idx + 1}/${blocks.length}] ${info.status}${cwdPart} · \`$ ${cmdPreview}\``,
+        );
       });
       return lines.join("\n");
     }
@@ -282,7 +347,9 @@ export default {
 
     function renderFallbackCard(card) {
       const { conversationId: currentConvId } = currentRouteInfo();
-      const isRemoteConv = Boolean(card.conversationId && !card.conversationId.startsWith("local:"));
+      const isRemoteConv = Boolean(
+        card.conversationId && !card.conversationId.startsWith("local:"),
+      );
       const isDifferentConv = isRemoteConv && currentConvId !== card.conversationId;
       const editor = visibleComposer();
       const existingText = editor ? (editor.innerText || "").trim() : "";
@@ -533,7 +600,9 @@ export default {
         });
         if (res.ok) {
           showToast(
-            meta.offline ? "已注入 #run 协议（relay 离线，用默认参数）" : "已注入 #run 协议到输入框",
+            meta.offline
+              ? "已注入 #run 协议（relay 离线，用默认参数）"
+              : "已注入 #run 协议到输入框",
           );
         } else {
           const copied = await copyText(snippet);
@@ -544,7 +613,8 @@ export default {
 
     function currentExecCount(conversationId) {
       if (!execConversationId) return 0;
-      if (conversationId) return conversationId === execConversationId ? execCountInConversation : 0;
+      if (conversationId)
+        return conversationId === execConversationId ? execCountInConversation : 0;
       return execConversationId.startsWith("local:") ? execCountInConversation : 0;
     }
 
@@ -571,9 +641,9 @@ export default {
           const block = blocks[index];
           const { command, cwd, timeoutMs } = block;
           const blockTimeoutMs = timeoutMs ?? EXEC_TIMEOUT_MS;
-          const key = `${turnId}:${index}:${hashText(`${cwd ?? ""}\n${blockTimeoutMs}\n${command}`)}`;
-          if (execHandled.has(key)) continue;
-          execHandled.add(key);
+          const key = makeBlockKey(turnId, index, block);
+          if (hasExecHandled(key)) continue;
+          markExecHandled(key);
           const danger = firstDangerPattern(command);
           if (danger) {
             const st = `拦截:${danger}`;
@@ -688,7 +758,9 @@ export default {
             error: filled.error,
             chars: message.length,
             conversation_id: conversationId,
-            ...(attachmentInfo ? { attached: true, attachment_filename: attachmentInfo.filename } : {}),
+            ...(attachmentInfo
+              ? { attached: true, attachment_filename: attachmentInfo.filename }
+              : {}),
             ...filled.detail,
           },
           targetPort,
@@ -726,15 +798,206 @@ export default {
       reportDiag("result_sent", diagPayload, targetPort);
     }
 
+    function currentLatestVisibleResponseTurnId() {
+      const resp = [...document.querySelectorAll(RESPONSE)].findLast(
+        (node) => node.getClientRects().length,
+      );
+      const body = resp?.querySelector(BODY);
+      return body?.id ? body.id.replace(/^model-response-message-content/, "") : "";
+    }
+
+    function clearPendingCatchup() {
+      if (!pendingCatchup) return;
+      if (pendingCatchup.timerId !== null) {
+        clearTimeout(pendingCatchup.timerId);
+      }
+      pendingCatchup = null;
+    }
+
+    function inspectLatestResponseForRun({ staleTurnId = "" } = {}) {
+      const { inApp, conversationId } = currentRouteInfo();
+      if (!inApp || !conversationId) return { status: "no_conversation" };
+      if (document.hidden || document.visibilityState === "hidden") {
+        return { status: "hidden" };
+      }
+      const generating = [...document.querySelectorAll(STOP)].some(
+        (btn) => btn.getClientRects().length,
+      );
+      if (generating) return { status: "busy" };
+
+      const turns = [...document.querySelectorAll(`${RESPONSE}, ${USER_QUERY}`)].filter(
+        (node) => node.getClientRects().length,
+      );
+      if (turns.length === 0) return { status: "empty" };
+      const latestTurn = turns[turns.length - 1];
+      if (!latestTurn.matches(RESPONSE)) return { status: "not_model_turn" };
+
+      const body = latestTurn.querySelector(BODY);
+      if (!body) return { status: "not_ready" };
+      const turnId = body.id.replace(/^model-response-message-content/, "");
+      if (!turnId) return { status: "not_ready" };
+      if (staleTurnId && turnId === staleTurnId) return { status: "stale_dom" };
+      lastObservedTurnId = turnId;
+
+      if (ctx.observer?.isTurnCancelled?.(turnId)) return { status: "cancelled" };
+      const busy = body.getAttribute("aria-busy");
+      if (busy !== "false" || !latestTurn.querySelector(COPY)) return { status: "not_ready" };
+      if (latestTurn.querySelector(RESPONSE_ERROR)) return { status: "error_response" };
+
+      const markdown = markdownOf(body);
+      if (!markdown) return { status: "no_run" };
+      const blocks = findRunBlocks(markdown).slice(0, EXEC_LIMIT_PER_TURN);
+      if (blocks.length === 0) return { status: "no_run" };
+
+      const hasUnhandled = blocks.some(
+        (block, index) => !hasExecHandled(makeBlockKey(turnId, index, block)),
+      );
+      if (!hasUnhandled) return { status: "already_handled" };
+
+      return {
+        status: "ready",
+        conversationId,
+        turnId,
+        markdown,
+        url: location.href,
+      };
+    }
+
+    function catchupSettleMs() {
+      return typeof globalThis.__GEMINI_WATCH_TEST__ === "function"
+        ? CATCHUP_TEST_SETTLE_MS
+        : CATCHUP_SETTLE_MS;
+    }
+
+    function runPendingCatchup() {
+      const state = pendingCatchup;
+      if (!state) return;
+      state.timerId = null;
+      const { conversationId } = currentRouteInfo();
+      if (!conversationId || conversationId !== state.conversationId) {
+        clearPendingCatchup();
+        return;
+      }
+      const check = inspectLatestResponseForRun({ staleTurnId: state.staleTurnId });
+      if (check.status === "ready") {
+        clearPendingCatchup();
+        executeRunBlocks(check.markdown, check.conversationId, check.turnId, check.url).catch(
+          (error) =>
+            console.warn("[gemini-watch] executeRunBlocks(catchup)", error?.message ?? error),
+        );
+        return;
+      }
+      const retryable =
+        check.status === "empty" ||
+        check.status === "not_ready" ||
+        check.status === "stale_dom" ||
+        check.status === "busy";
+      if (!retryable || Date.now() - state.startedAt >= CATCHUP_MAX_WAIT_MS) {
+        clearPendingCatchup();
+      }
+    }
+
+    function armCatchupTimer({ fromMutation = false } = {}) {
+      if (!pendingCatchup) return;
+      const now = Date.now();
+      if (now - pendingCatchup.startedAt >= CATCHUP_MAX_WAIT_MS) {
+        if (pendingCatchup.timerId !== null) {
+          clearTimeout(pendingCatchup.timerId);
+          pendingCatchup.timerId = null;
+        }
+        runPendingCatchup();
+        return;
+      }
+      if (
+        fromMutation &&
+        pendingCatchup.timerId !== null &&
+        now - pendingCatchup.timerScheduledAt >= CATCHUP_DEBOUNCE_CAP_MS
+      ) {
+        return;
+      }
+      if (pendingCatchup.timerId !== null) {
+        clearTimeout(pendingCatchup.timerId);
+      } else {
+        pendingCatchup.timerScheduledAt = now;
+      }
+      pendingCatchup.timerId = setTimeout(runPendingCatchup, catchupSettleMs());
+    }
+
+    function scheduleLatestRunCheck({ staleTurnId = "" } = {}) {
+      const { inApp, conversationId } = currentRouteInfo();
+      if (!inApp || !conversationId) {
+        clearPendingCatchup();
+        return;
+      }
+      if (document.hidden || document.visibilityState === "hidden") return;
+      const preservedStale =
+        !staleTurnId &&
+        pendingCatchup &&
+        pendingCatchup.conversationId === conversationId &&
+        pendingCatchup.staleTurnId
+          ? pendingCatchup.staleTurnId
+          : staleTurnId;
+      clearPendingCatchup();
+      const now = Date.now();
+      pendingCatchup = {
+        conversationId,
+        staleTurnId: preservedStale,
+        startedAt: now,
+        timerScheduledAt: now,
+        timerId: null,
+      };
+      armCatchupTimer();
+    }
+
     ctx.onReplyComplete((payload) => {
+      if (payload.turnId) lastObservedTurnId = payload.turnId;
       executeRunBlocks(payload.markdown, payload.conversationId, payload.turnId, payload.url).catch(
         (error) => console.warn("[gemini-watch] executeRunBlocks", error?.message ?? error),
       );
     });
 
     ctx.onRouteChange(() => {
+      const { conversationId } = currentRouteInfo();
+      const prevConvId = lastRouteConvId;
+      const staleTurnId =
+        prevConvId && conversationId && prevConvId !== conversationId ? lastObservedTurnId : "";
+      lastRouteConvId = conversationId;
+      if (!conversationId) {
+        clearPendingCatchup();
+      } else {
+        scheduleLatestRunCheck({ staleTurnId });
+      }
       restorePendingFallback();
     });
+
+    ctx.onDomMutation(() => {
+      const { conversationId } = currentRouteInfo();
+      if (conversationId && conversationId === lastRouteConvId) {
+        const tid = currentLatestVisibleResponseTurnId();
+        if (tid) lastObservedTurnId = tid;
+      }
+      if (pendingCatchup && conversationId === pendingCatchup.conversationId) {
+        armCatchupTimer({ fromMutation: true });
+      }
+    });
+
+    ctx.onStorage(EXEC_HANDLED_STORAGE_KEY, () => {
+      syncHandledFromStorage();
+    });
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && document.visibilityState !== "hidden") {
+          scheduleLatestRunCheck();
+        }
+      });
+    }
+
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("focus", () => {
+        scheduleLatestRunCheck();
+      });
+    }
 
     ctx.registerCardSlot(
       "exec-fallback",
@@ -781,7 +1044,9 @@ export default {
 
     return {
       init() {
+        syncHandledFromStorage();
         restorePendingFallback();
+        scheduleLatestRunCheck();
       },
       testHooks: {
         parseRunHeader,
@@ -792,9 +1057,17 @@ export default {
         truncateForChat,
         EXEC_TIMEOUT_MS,
         EXEC_MESSAGE_MAX_CHARS,
+        EXEC_HANDLED_STORAGE_KEY,
         buildProtocolSnippet,
         injectProtocolSnippet,
         restorePendingFallback,
+        inspectLatestResponseForRun,
+        scheduleLatestRunCheck,
+        initExec: () => {
+          syncHandledFromStorage();
+          restorePendingFallback();
+          scheduleLatestRunCheck();
+        },
         getFallbackCards: () => fallbackCards,
       },
     };

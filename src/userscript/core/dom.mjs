@@ -1,7 +1,10 @@
 export const APP = /^\/(?:u\/\d+\/)?app(?:\/([\w-]+))?\/?$/;
 export const RESPONSE = "chat-window model-response";
+export const USER_QUERY = "chat-window user-query";
+export const RESPONSE_ERROR = '[role="alert"], response-error, message-error';
 export const BODY = "model-response-content message-content .markdown-main-panel[id][aria-busy]";
-export const COPY = 'message-actions copy-button button:not([disabled]):not([aria-disabled="true"])';
+export const COPY =
+  'message-actions copy-button button:not([disabled]):not([aria-disabled="true"])';
 export const STOP = 'button[aria-label="Stop response"], button[aria-label^="停止"]';
 export const COMPOSER = 'rich-textarea .ql-editor[role="textbox"], div.ql-editor[role="textbox"]';
 export const SEND = ".send-button button, button.send-button";
@@ -296,9 +299,9 @@ export function findModeMenu(switchBtn) {
 export function isModeMenuOpen(switchBtn, menu = findModeMenu(switchBtn)) {
   return Boolean(
     switchBtn &&
-      menu &&
-      switchBtn.getAttribute("aria-expanded") === "true" &&
-      menu.getAttribute("data-visible") !== "false",
+    menu &&
+    switchBtn.getAttribute("aria-expanded") === "true" &&
+    menu.getAttribute("data-visible") !== "false",
   );
 }
 
@@ -313,9 +316,9 @@ export function isModeMenuClosed(switchBtn) {
 export function isPeriodicStubOpen(switchBtn) {
   return Boolean(
     switchBtn &&
-      switchBtn.getAttribute("aria-expanded") === "true" &&
-      !findModeMenu(switchBtn) &&
-      document.querySelector(".popover-menu.periodic-compact"),
+    switchBtn.getAttribute("aria-expanded") === "true" &&
+    !findModeMenu(switchBtn) &&
+    document.querySelector(".popover-menu.periodic-compact"),
   );
 }
 
@@ -333,8 +336,8 @@ export async function openModeMenuSafely(switchBtn) {
   const initialMenu = findModeMenu(switchBtn);
   const wasOpen = Boolean(
     switchBtn.getAttribute("aria-expanded") === "true" &&
-      initialMenu &&
-      initialMenu.getAttribute("data-visible") !== "false",
+    initialMenu &&
+    initialMenu.getAttribute("data-visible") !== "false",
   );
   const closeIfWeOpened = async () => {
     if (!wasOpen && !isModeMenuClosed(switchBtn)) {

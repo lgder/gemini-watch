@@ -1,4 +1,4 @@
-import { APP, BODY, COPY, RESPONSE, STOP } from "./dom.mjs";
+import { APP, BODY, COPY, RESPONSE, RESPONSE_ERROR, STOP } from "./dom.mjs";
 import { renderHud } from "./hud.mjs";
 import { markdownOf } from "./markdown.mjs";
 import { deliverReply, getActivePort } from "./relay.mjs";
@@ -11,6 +11,7 @@ let timer = null;
 let lastRoutePath = "";
 let started = false;
 const sent = new Set();
+const cancelledTurns = new Set();
 
 const mutationHandlers = new Set();
 const routeChangeHandlers = new Set();
@@ -139,8 +140,7 @@ export function scan() {
     return;
   }
   const rendered = busy === "false" && !!response.querySelector(COPY);
-  const backgroundReady =
-    document.hidden && !response.querySelector('[role="alert"], response-error, message-error');
+  const backgroundReady = document.hidden && !response.querySelector(RESPONSE_ERROR);
   if (!rendered && !backgroundReady) return;
 
   if (conversationId) {
@@ -198,7 +198,18 @@ export function startObserver() {
   document.addEventListener(
     "click",
     (event) => {
-      if (active && event.target?.closest?.(STOP)) active.cancelled = true;
+      if (!event.target?.closest?.(STOP)) return;
+      if (active) {
+        active.cancelled = true;
+        if (active.turnId) cancelledTurns.add(active.turnId);
+      }
+      const latestResp = [...document.querySelectorAll(RESPONSE)].findLast(
+        (node) => node.getClientRects().length,
+      );
+      const latestTurnId = latestResp
+        ?.querySelector(BODY)
+        ?.id?.replace(/^model-response-message-content/, "");
+      if (latestTurnId) cancelledTurns.add(latestTurnId);
     },
     true,
   );
@@ -240,6 +251,10 @@ export function startObserver() {
       attributeFilter: ["aria-busy", "disabled", "aria-disabled", "class"],
     });
   }
+}
+
+export function isTurnCancelled(turnId) {
+  return Boolean(turnId && cancelledTurns.has(turnId));
 }
 
 export function syncInitialRoute() {
