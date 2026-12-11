@@ -223,6 +223,7 @@ export default {
             message: card.message,
             summary: card.summary,
             blocksCount: card.blocksCount,
+            backendLabel: card.backendLabel || "",
             createdAt: Date.now(),
           }),
         );
@@ -425,7 +426,13 @@ export default {
         domEl(
           "div",
           { className: "gw-head" },
-          domEl("span", {}, "# run 执行完毕 · 未自动发送"),
+          domEl(
+            "span",
+            {},
+            card.backendLabel
+              ? `# run 执行完毕 · 未自动发送 [${card.backendLabel}]`
+              : "# run 执行完毕 · 未自动发送",
+          ),
           domEl(
             "button",
             {
@@ -554,6 +561,8 @@ export default {
         execConversationId = conversationId;
         execCountInConversation = 0;
       }
+      const targetPort = relay.getActivePort();
+      const backendLabel = relay.isMultiBackendActive() ? relay.getActiveBackend().shortLabel : "";
       const sections = [];
       const statuses = [];
       const blockResults = [];
@@ -576,7 +585,8 @@ export default {
             continue;
           }
           execCountInConversation += 1;
-          setRunningStatus(`⏳ 正在执行 # run (${index + 1}/${blocks.length})…`);
+          const backendPrefix = backendLabel ? `[${backendLabel}] ` : "";
+          setRunningStatus(`⏳ ${backendPrefix}正在执行 # run (${index + 1}/${blocks.length})…`);
           let result;
           try {
             const execPayload = {
@@ -587,7 +597,12 @@ export default {
               timeout_ms: blockTimeoutMs,
             };
             if (cwd) execPayload.cwd = cwd;
-            result = await relay.relayPost("/api/exec", execPayload, blockTimeoutMs + 15000);
+            result = await relay.relayPost(
+              "/api/exec",
+              execPayload,
+              blockTimeoutMs + 15000,
+              targetPort,
+            );
           } catch (error) {
             result = { ok: false, error: error?.message ?? "request_failed" };
           }
@@ -616,11 +631,15 @@ export default {
       const wrongConv =
         !inApp || (!conversationId.startsWith("local:") && currentConvId !== conversationId);
       if (wrongConv) {
-        reportDiag("result_send_failed", {
-          error: "wrong_conversation",
-          expected_conversation_id: conversationId,
-          current_conversation_id: currentConvId,
-        });
+        reportDiag(
+          "result_send_failed",
+          {
+            error: "wrong_conversation",
+            expected_conversation_id: conversationId,
+            current_conversation_id: currentConvId,
+          },
+          targetPort,
+        );
         pushFallbackCard({
           turnId,
           conversationId,
@@ -629,6 +648,7 @@ export default {
           message: fallbackMessage,
           summary,
           blocksCount: sections.length,
+          backendLabel,
         });
         return;
       }
@@ -662,13 +682,17 @@ export default {
           filled.error,
           filled.detail ?? "",
         );
-        reportDiag("result_send_failed", {
-          error: filled.error,
-          chars: message.length,
-          conversation_id: conversationId,
-          ...(attachmentInfo ? { attached: true, attachment_filename: attachmentInfo.filename } : {}),
-          ...filled.detail,
-        });
+        reportDiag(
+          "result_send_failed",
+          {
+            error: filled.error,
+            chars: message.length,
+            conversation_id: conversationId,
+            ...(attachmentInfo ? { attached: true, attachment_filename: attachmentInfo.filename } : {}),
+            ...filled.detail,
+          },
+          targetPort,
+        );
         pushFallbackCard({
           turnId,
           conversationId,
@@ -677,6 +701,7 @@ export default {
           message,
           summary,
           blocksCount: sections.length,
+          backendLabel,
         });
         return;
       }
@@ -698,7 +723,7 @@ export default {
         chars: message.length,
         ...(attachmentInfo ? { attached: true } : {}),
       });
-      reportDiag("result_sent", diagPayload);
+      reportDiag("result_sent", diagPayload, targetPort);
     }
 
     ctx.onReplyComplete((payload) => {

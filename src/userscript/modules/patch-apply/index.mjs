@@ -19,6 +19,7 @@ export default {
       registerPanel,
       registerDockItem,
       onStorage,
+      onBackendChange,
     } = ctx;
     const { domEl, formatBytesCompact, formatRelativeTime, svgEl } = dom;
 
@@ -163,14 +164,21 @@ export default {
       };
     }
 
+    let listReqSeq = 0;
+    let loadingPort = null;
+
     async function refreshDownloadPatches({ silent = false } = {}) {
-      if (patchState.loading) return;
+      const reqPort = relay.getActivePort();
+      if (patchState.loading && loadingPort === reqPort) return;
+      const seq = ++listReqSeq;
+      loadingPort = reqPort;
       patchState.loading = true;
       patchState.errorText = "";
       patchState.statusText = "";
       if (!silent) renderHud();
       try {
-        const res = await relay.relayGet("/api/patches/downloads", 20000);
+        const res = await relay.relayGet("/api/patches/downloads", 20000, reqPort);
+        if (seq !== listReqSeq || reqPort !== relay.getActivePort()) return;
         if (!res.ok) {
           patchState.errorText = `扫描下载目录失败：${res.error || `HTTP ${res.status}`}`;
           return;
@@ -190,10 +198,14 @@ export default {
         patchState.items = [...localItems, ...downloadItems];
         patchState.loaded = true;
       } catch (error) {
+        if (seq !== listReqSeq || reqPort !== relay.getActivePort()) return;
         patchState.errorText = `无法连接本机 relay：${error?.message ?? "unknown"}`;
       } finally {
-        patchState.loading = false;
-        renderHud();
+        if (seq === listReqSeq) {
+          patchState.loading = false;
+          loadingPort = null;
+          renderHud();
+        }
       }
     }
 
@@ -245,12 +257,15 @@ export default {
       }
       renderHud();
 
+      const targetPort = relay.getActivePort();
       try {
         const res = await relay.relayPost(
           "/api/patches/delete",
           { file_paths: downloadTargets.map((i) => i.file_path) },
           20000,
+          targetPort,
         );
+        if (targetPort !== relay.getActivePort()) return { ok: true, stale: true };
         const resultList = Array.isArray(res.results) ? res.results : [];
         const removedKeys = new Set(localTargets.map((i) => i.key));
         let deletedDisk = 0;
@@ -345,7 +360,17 @@ export default {
             content,
           });
         }
-        const res = await relay.relayPost("/api/patches/inspect", { patches: payloadPatches }, 20000);
+        const reqPort = relay.getActivePort();
+        const seq = ++listReqSeq;
+        const res = await relay.relayPost(
+          "/api/patches/inspect",
+          { patches: payloadPatches },
+          20000,
+          reqPort,
+        );
+        if (seq !== listReqSeq || reqPort !== relay.getActivePort()) {
+          return { ok: false, error: "backend_changed" };
+        }
         if (!res.ok || !Array.isArray(res.results)) {
           patchState.errorText = `检测 Patch 失败：${res.error || `HTTP ${res.status}`}`;
           patchState.statusText = "";
@@ -391,7 +416,17 @@ export default {
           repo_path: repoPath,
           ...(item.content !== null ? { content: item.content } : { file_path: item.file_path }),
         };
-        const res = await relay.relayPost("/api/patches/inspect", { patches: [reqPatch] }, 20000);
+        const reqPort = relay.getActivePort();
+        const seq = ++listReqSeq;
+        const res = await relay.relayPost(
+          "/api/patches/inspect",
+          { patches: [reqPatch] },
+          20000,
+          reqPort,
+        );
+        if (seq !== listReqSeq || reqPort !== relay.getActivePort()) {
+          return { ok: false, error: "backend_changed" };
+        }
         if (!res.ok || !Array.isArray(res.results) || !res.results[0]) {
           patchState.errorText = `切换目标仓库检测失败：${res.error || `HTTP ${res.status}`}`;
           return { ok: false, error: res.error || "inspect_failed" };
@@ -440,13 +475,19 @@ export default {
       patchState.statusText = `正在校验并应用 ${targets.length} 个 Patch…`;
       renderHud();
 
+      const targetPort = relay.getActivePort();
       try {
         const reqPatches = targets.map((item) => ({
           filename: item.filename,
           repo_path: item.repo?.path,
           ...(item.content !== null ? { content: item.content } : { file_path: item.file_path }),
         }));
-        const res = await relay.relayPost("/api/patches/apply", { patches: reqPatches }, 30000);
+        const res = await relay.relayPost(
+          "/api/patches/apply",
+          { patches: reqPatches },
+          30000,
+          targetPort,
+        );
         const results = Array.isArray(res.results) ? res.results : [];
         for (let i = 0; i < targets.length; i += 1) {
           const target = targets[i];
@@ -486,6 +527,7 @@ export default {
                 "/api/patches/delete",
                 { file_paths: appliedDownloads.map((t) => t.file_path) },
                 15000,
+                targetPort,
               );
               const delResults = Array.isArray(delRes.results) ? delRes.results : [];
               const cleanedKeys = new Set();
@@ -1213,6 +1255,24 @@ export default {
       patchAutoClean = event.newValue === "1";
       patchState.autoCleanAfterApply = patchAutoClean;
       renderHud();
+    });
+
+    onBackendChange?.((ev) => {
+      if (!ev || ev.prevPort === ev.nextPort) return;
+      listReqSeq += 1;
+      patchState.loading = false;
+      loadingPort = null;
+      patchState.loaded = false;
+      patchState.scanDirs = [];
+      patchState.repos = [];
+      patchState.items = [];
+      patchState.expandedFiles.clear();
+      patchState.errorText = "";
+      patchState.statusText = "";
+      clearConfirmClearAll();
+      if (isPanelOpen(PANEL_ID)) {
+        refreshDownloadPatches();
+      }
     });
 
     registerPanel(PANEL_ID, renderPatchCard, {

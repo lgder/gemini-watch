@@ -16,6 +16,7 @@ export default {
       isPanelOpen,
       registerPanel,
       registerDockItem,
+      onBackendChange,
     } = ctx;
     const { domEl, formatBytesCompact, formatRelativeTime } = dom;
     const {
@@ -48,13 +49,20 @@ export default {
       errorText: "",
     };
 
+    let listReqSeq = 0;
+    let loadingPort = null;
+
     async function refreshRepoList({ silent = false } = {}) {
-      if (packState.loading) return;
+      const reqPort = relay.getActivePort();
+      if (packState.loading && loadingPort === reqPort) return;
+      const seq = ++listReqSeq;
+      loadingPort = reqPort;
       packState.loading = true;
       packState.errorText = "";
       if (!silent) renderHud();
       try {
-        const res = await relay.relayGet("/api/repos");
+        const res = await relay.relayGet("/api/repos", 8000, reqPort);
+        if (seq !== listReqSeq || reqPort !== relay.getActivePort()) return;
         if (!res.ok) {
           packState.errorText = `加载项目列表失败：${res.error || `HTTP ${res.status}`}`;
           return;
@@ -63,10 +71,14 @@ export default {
         packState.items = Array.isArray(res.items) ? res.items : [];
         packState.loaded = true;
       } catch (error) {
+        if (seq !== listReqSeq || reqPort !== relay.getActivePort()) return;
         packState.errorText = `无法连接本机 relay：${error?.message ?? "unknown"}`;
       } finally {
-        packState.loading = false;
-        renderHud();
+        if (seq === listReqSeq) {
+          packState.loading = false;
+          loadingPort = null;
+          renderHud();
+        }
       }
     }
 
@@ -89,8 +101,10 @@ export default {
       if (!trimmed) return { ok: false, error: "empty_path" };
       packState.errorText = "";
       renderHud();
+      const targetPort = relay.getActivePort();
       try {
-        const res = await relay.relayPost("/api/repos/custom", { path: trimmed });
+        const res = await relay.relayPost("/api/repos/custom", { path: trimmed }, 8000, targetPort);
+        if (targetPort !== relay.getActivePort()) return res;
         if (!res.ok) {
           packState.errorText =
             res.error === "bad_cwd"
@@ -115,8 +129,15 @@ export default {
     }
 
     async function removeCustomRepoPath(targetPath) {
+      const targetPort = relay.getActivePort();
       try {
-        const res = await relay.relayPost("/api/repos/custom/remove", { path: targetPath });
+        const res = await relay.relayPost(
+          "/api/repos/custom/remove",
+          { path: targetPath },
+          8000,
+          targetPort,
+        );
+        if (targetPort !== relay.getActivePort()) return;
         if (!res.ok) {
           packState.errorText = `移除失败：${res.error || `HTTP ${res.status}`}`;
           renderHud();
@@ -172,6 +193,7 @@ export default {
       packState.statusText = "正在切换到任务模式…";
       renderHud();
 
+      const targetPort = relay.getActivePort();
       try {
         const modeRes = await switchToTaskMode();
 
@@ -188,10 +210,15 @@ export default {
           renderHud();
 
           try {
-            const res = await relay.relayPostBinary("/api/repos/pack", {
-              path: targetPath,
-              remember: isManual,
-            });
+            const res = await relay.relayPostBinary(
+              "/api/repos/pack",
+              {
+                path: targetPath,
+                remember: isManual,
+              },
+              60000,
+              targetPort,
+            );
             if (!res.ok || !res.buffer) {
               failures.push(`${shortName}: ${res.error || `HTTP ${res.status}`}`);
               continue;
@@ -247,14 +274,18 @@ export default {
           });
         }
 
-        reportDiag("repo_pack_uploaded", {
-          count: packedFiles.length,
-          files: packedFiles.map((f) => f.name),
-          via: uploadRes.via,
-          task_mode: modeRes,
-          prompt_injected: promptRes.ok === true,
-          failures,
-        });
+        reportDiag(
+          "repo_pack_uploaded",
+          {
+            count: packedFiles.length,
+            files: packedFiles.map((f) => f.name),
+            via: uploadRes.via,
+            task_mode: modeRes,
+            prompt_injected: promptRes.ok === true,
+            failures,
+          },
+          targetPort,
+        );
 
         const modePrefix = modeRes.switched
           ? "已切至任务模式并"
@@ -526,6 +557,22 @@ export default {
       bodyChildren.push(domEl("div", { className: "gw-actions" }, actions));
       return domEl("div", { className: "gw-card gw-pack-card" }, bodyChildren);
     }
+
+    onBackendChange?.((ev) => {
+      if (!ev || ev.prevPort === ev.nextPort) return;
+      listReqSeq += 1;
+      packState.loading = false;
+      loadingPort = null;
+      packState.loaded = false;
+      packState.groups = [];
+      packState.items = [];
+      packState.selected.clear();
+      packState.errorText = "";
+      packState.statusText = "";
+      if (isPanelOpen(PANEL_ID)) {
+        refreshRepoList();
+      }
+    });
 
     registerPanel(PANEL_ID, renderPackCard);
 

@@ -419,6 +419,13 @@ export function loadConfig(options = {}) {
     options.port !== undefined && options.port !== null
       ? Number(options.port)
       : Number(env.PORT ?? DEFAULT_PORT);
+  const rawLabel =
+    options.label !== undefined && options.label !== null
+      ? String(options.label)
+      : typeof env.GEMINI_WATCH_LABEL === "string"
+        ? env.GEMINI_WATCH_LABEL
+        : "";
+  const label = rawLabel.replace(/[\r\n]+/g, " ").trim().slice(0, 64) || null;
   const stateDir = resolveStateDir(env, options.stateDir ?? null, { platform });
   const repoRoot = options.repoRoot ? path.resolve(options.repoRoot) : REPO_ROOT;
   const modulesDir = options.modulesDir ? path.resolve(options.modulesDir) : DEFAULT_MODULES_DIR;
@@ -473,6 +480,7 @@ export function loadConfig(options = {}) {
     platform,
     host,
     port,
+    label,
     repoRoot,
     modulesDir,
     extraModulesDirs,

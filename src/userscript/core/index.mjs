@@ -10,6 +10,23 @@ export function boot(modules = [], { version = "1.0.0" } = {}) {
   relay.setVersion(version);
   initStorageListener();
   hud.initHudKeyListener();
+  relay.syncConversationRoute(dom.currentRouteInfo().conversationId);
+  observer.onRouteChange(() => {
+    relay.syncConversationRoute(dom.currentRouteInfo().conversationId);
+  });
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener(
+      "click",
+      (ev) => {
+        const anchor = ev?.target?.closest?.('a[href*="/app/"]');
+        if (!anchor) return;
+        if (!dom.currentRouteInfo().conversationId) {
+          relay.clearDraftPort();
+        }
+      },
+      true,
+    );
+  }
 
   const ctx = {
     version,
@@ -39,6 +56,7 @@ export function boot(modules = [], { version = "1.0.0" } = {}) {
     showToast: hud.showToast,
     renderHud: hud.renderHud,
     reportDiag: relay.reportDiag,
+    onBackendChange: relay.onBackendChange,
     enqueueModeMenuTask: dom.enqueueModeMenuTask,
   };
 
@@ -77,6 +95,17 @@ export function boot(modules = [], { version = "1.0.0" } = {}) {
     formatRelativeTime: dom.formatRelativeTime,
     enqueueModeMenuTask: dom.enqueueModeMenuTask,
     waitModeMenuIdle: dom.waitModeMenuIdle,
+    getActivePort: relay.getActivePort,
+    getActiveBackend: relay.getActiveBackend,
+    getBackendsState: relay.getBackendsState,
+    selectBackendForCurrentConversation: relay.selectBackendForCurrentConversation,
+    clearCurrentConversationBinding: relay.clearCurrentConversationBinding,
+    setDefaultBackend: relay.setDefaultBackend,
+    upsertBackend: relay.upsertBackend,
+    removeBackend: relay.removeBackend,
+    probeBackendHealth: relay.probeBackendHealth,
+    probeAllBackends: relay.probeAllBackends,
+    syncConversationRoute: relay.syncConversationRoute,
   };
 
   for (const mod of sortedModules) {
@@ -92,6 +121,13 @@ export function boot(modules = [], { version = "1.0.0" } = {}) {
       }
     }
   }
+
+  relay.onBackendChange((ev) => {
+    if (ev && ev.prevPort !== ev.nextPort) {
+      relay.sendHello(registeredNames, ev.nextPort);
+    }
+    hud.renderHud();
+  });
 
   observer.startObserver();
 

@@ -791,16 +791,20 @@ function createMockEnv(initialPath = "/app/conv123") {
     },
     GM_xmlhttpRequest: (opts) => {
       const parsedUrl = new URL(opts.url);
+      const port = Number(parsedUrl.port || (parsedUrl.protocol === "https:" ? 443 : 80));
       const key = `${opts.method.toUpperCase()} ${parsedUrl.pathname}`;
+      const portKey = `${port}:${key}`;
       const body = opts.data ? JSON.parse(opts.data) : null;
       requests.push({
         method: opts.method.toUpperCase(),
+        port,
+        url: opts.url,
         path: parsedUrl.pathname,
         search: parsedUrl.search,
         headers: opts.headers || {},
         body,
       });
-      const handler = responders[key];
+      const handler = responders[portKey] ?? responders[key];
       if (!handler) {
         opts.onload({
           status: 404,
@@ -808,19 +812,30 @@ function createMockEnv(initialPath = "/app/conv123") {
         });
         return;
       }
-      const res = handler(body, parsedUrl, opts);
-      if (opts.responseType === "arraybuffer" && res.binary) {
-        opts.onload({
-          status: res.status ?? 200,
-          response: res.binary,
-          responseHeaders: res.headers || "content-type: application/zip",
-        });
+      const finish = (res) => {
+        if (res?.networkError) {
+          opts.onerror?.();
+          return;
+        }
+        if (opts.responseType === "arraybuffer" && res.binary) {
+          opts.onload({
+            status: res.status ?? 200,
+            response: res.binary,
+            responseHeaders: res.headers || "content-type: application/zip",
+          });
+        } else {
+          opts.onload({
+            status: res.status ?? 200,
+            responseText: JSON.stringify(res.json ?? { ok: true }),
+            responseHeaders: res.headers || "content-type: application/json",
+          });
+        }
+      };
+      const maybePromise = handler(body, parsedUrl, opts);
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(finish, () => opts.onerror?.());
       } else {
-        opts.onload({
-          status: res.status ?? 200,
-          responseText: JSON.stringify(res.json ?? { ok: true }),
-          responseHeaders: res.headers || "content-type: application/json",
-        });
+        finish(maybePromise);
       }
     },
     __GEMINI_WATCH_TEST__: (hooks) => {
@@ -1797,5 +1812,210 @@ test("buildUserscript 支持从 stateDir 与 GEMINI_WATCH_EXTRA_USERSCRIPT_MODUL
     assert.doesNotMatch(bundle, /SHADOW_EXEC/);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("backends 模块：多端口管理、按会话独立绑定、Token 隔离、健康探测与跨模块联动", async () => {
+  const env = createMockEnv("/app/convA");
+  const { hooks, responders, requests, doc, locationObj } = env;
+  try {
+    responders["8710:GET /api/token"] = () => ({ status: 200, json: { ok: true, token: "tok-8710" } });
+    responders["8711:GET /api/token"] = () => ({ status: 200, json: { ok: true, token: "tok-8711" } });
+    responders["8710:GET /health"] = () => ({
+      status: 200,
+      json: { ok: true, port: 8710, hostname: "arch-local", platform: "linux", label: "本地" },
+    });
+    responders["8711:GET /health"] = () => ({
+      status: 200,
+      json: { ok: true, port: 8711, hostname: "cloud-gpu", platform: "linux", label: "云主机" },
+    });
+    responders["8712:GET /health"] = () => ({ networkError: true });
+    responders["8711:GET /api/repos"] = () => ({
+      status: 200,
+      json: {
+        ok: true,
+        groups: [{ title: "远端", items: [{ name: "remote-app", path: "~/remote-app", exists: true }] }],
+        items: [{ name: "remote-app", path: "~/remote-app", exists: true }],
+      },
+    });
+    responders["8711:POST /api/exec"] = () => ({
+      status: 200,
+      json: { ok: true, exit_code: 0, duration_ms: 12, cwd: "/srv/app", stdout: "from-8711\n", stderr: "" },
+    });
+
+    // 1. 初始默认 8710，不能删除最后一个后端
+    assert.equal(hooks.getActivePort(), 8710);
+    assert.equal(hooks.removeBackend(8710).error, "last_backend");
+
+    // 2. 添加新后端（含非法端口与重复端口校验）
+    assert.equal(hooks.upsertBackend({ port: "99999", name: "bad" }).error, "invalid_port");
+    assert.equal(hooks.upsertBackend({ port: "8710", name: "dup" }).error, "duplicate_port");
+    assert.equal(hooks.upsertBackend({ port: 8711, name: "云主机" }).ok, true);
+    assert.equal(hooks.upsertBackend({ port: 8712, name: "离线机" }).ok, true);
+
+    // 3. 打开后端面板自动并发探测全部端口健康状态
+    hooks.toggleBackendsPanel();
+    await new Promise((r) => setTimeout(r, 20));
+    const stateAfterProbe = hooks.getBackendsState();
+    const b8710 = stateAfterProbe.items.find((i) => i.port === 8710);
+    const b8711 = stateAfterProbe.items.find((i) => i.port === 8711);
+    const b8712 = stateAfterProbe.items.find((i) => i.port === 8712);
+    assert.equal(b8710.health.status, "online");
+    assert.equal(b8710.health.hostname, "arch-local");
+    assert.equal(b8711.health.status, "online");
+    assert.equal(b8711.health.hostname, "cloud-gpu");
+    assert.equal(b8712.health.status, "offline");
+
+    // 4. 在 convA 打开 repo-pack 加载 8710 数据，再切换 convA 绑定到 8711，验证自动刷新与 Token 隔离
+    hooks.togglePackPanel();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      requests.some((r) => r.port === 8710 && r.path === "/api/repos" && r.headers["X-Gemini-Watch-Token"] === "tok-8710"),
+    );
+
+    assert.equal(hooks.selectBackendForCurrentConversation(8711).ok, true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(hooks.getActivePort(), 8711);
+    assert.ok(
+      requests.some((r) => r.port === 8711 && r.path === "/api/repos" && r.headers["X-Gemini-Watch-Token"] === "tok-8711"),
+    );
+    assert.ok(requests.some((r) => r.port === 8711 && r.path === "/api/hello"));
+    assert.equal(hooks.getPackState().items[0]?.name, "remote-app");
+
+    // 5. 路由切到未绑定的 convB -> 自动回退全局默认 8710；切回 convA -> 自动恢复 8711
+    locationObj.assign("https://gemini.google.com/app/convB");
+    hooks.scan();
+    assert.equal(hooks.getActivePort(), 8710);
+
+    locationObj.assign("https://gemini.google.com/app/convA");
+    hooks.scan();
+    assert.equal(hooks.getActivePort(), 8711);
+
+    // 6. 新会话 /app 暂选 8711 后路由生成 /app/convNew -> 自动落盘绑定到 convNew
+    locationObj.assign("https://gemini.google.com/app");
+    hooks.scan();
+    assert.equal(hooks.getActivePort(), 8710);
+    hooks.selectBackendForCurrentConversation(8711);
+    assert.equal(hooks.getActivePort(), 8711);
+    locationObj.assign("https://gemini.google.com/app/convNew");
+    hooks.scan();
+    assert.equal(hooks.getActivePort(), 8711);
+    assert.equal(hooks.getBackendsState().boundPort, 8711);
+
+    // 7. 多后端下执行 # run：请求发往 8711，且回退卡片标题标注目标后端
+    await hooks.executeRunBlocks("```bash\n# run\necho hi\n```", "convNew", "turn-multi-1");
+    assert.ok(
+      requests.some((r) => r.port === 8711 && r.path === "/api/exec" && r.headers["X-Gemini-Watch-Token"] === "tok-8711"),
+    );
+    const hud = doc.getElementById("gemini-watch-hud");
+    assert.match(hud.textContent, /云主机:8711/);
+    assert.match(hud.textContent, /# run 执行完毕 · 未自动发送 \[云主机:8711\]/);
+
+    // 8. 设为默认 + 删除后端时清理绑定并回退
+    assert.equal(hooks.setDefaultBackend(8711).ok, true);
+    assert.equal(hooks.removeBackend(8711).ok, true);
+    assert.equal(hooks.getActivePort(), 8710);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("backends 边界回归：异步竞态不串台、401 单端口刷新、端口迁移、焦点不跳回与慢探测不复活", async () => {
+  const env = createMockEnv("/app/convRace");
+  const { hooks, responders, doc } = env;
+  try {
+    let tok8710Calls = 0;
+    let tok8711Calls = 0;
+    let fail8711Once = true;
+    let releaseSlow8710Repos = null;
+    let releaseSlow8712Health = null;
+
+    responders["8710:GET /api/token"] = () => {
+      tok8710Calls += 1;
+      return { status: 200, json: { ok: true, token: `tok-8710-${tok8710Calls}` } };
+    };
+    responders["8711:GET /api/token"] = () => {
+      tok8711Calls += 1;
+      return { status: 200, json: { ok: true, token: `tok-8711-${tok8711Calls}` } };
+    };
+    responders["8710:GET /api/repos"] = () =>
+      new Promise((resolve) => {
+        releaseSlow8710Repos = () =>
+          resolve({
+            status: 200,
+            json: {
+              ok: true,
+              groups: [{ title: "8710", items: [{ name: "stale-8710", path: "~/stale-8710", exists: true }] }],
+              items: [{ name: "stale-8710", path: "~/stale-8710", exists: true }],
+            },
+          });
+      });
+    responders["8711:GET /api/repos"] = (_body, _url, opts) => {
+      if (fail8711Once && opts.headers?.["X-Gemini-Watch-Token"] === "tok-8711-1") {
+        fail8711Once = false;
+        return { status: 401, json: { ok: false, error: "unauthorized" } };
+      }
+      return {
+        status: 200,
+        json: {
+          ok: true,
+          groups: [{ title: "8711", items: [{ name: "fresh-8711", path: "~/fresh-8711", exists: true }] }],
+          items: [{ name: "fresh-8711", path: "~/fresh-8711", exists: true }],
+        },
+      };
+    };
+    responders["8712:GET /health"] = () =>
+      new Promise((resolve) => {
+        releaseSlow8712Health = () =>
+          resolve({
+            status: 200,
+            json: { ok: true, port: 8712, hostname: "ghost-node", platform: "linux", label: null },
+          });
+      });
+
+    assert.equal(hooks.upsertBackend({ port: 8711, name: "云主机" }).ok, true);
+    assert.equal(hooks.upsertBackend({ port: 8712, name: "临时机" }).ok, true);
+
+    // 1. 8710 /api/repos 挂起期间切到 8711：8711 立即拉取（含 401 仅刷新 8711 token），随后 8710 晚返回不污染 8711
+    hooks.togglePackPanel();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(hooks.selectBackendForCurrentConversation(8711).ok, true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(hooks.getPackState().items[0]?.name, "fresh-8711");
+    assert.equal(tok8710Calls, 1);
+    assert.equal(tok8711Calls, 2);
+
+    releaseSlow8710Repos?.();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(hooks.getPackState().items[0]?.name, "fresh-8711");
+
+    // 2. 慢健康探测返回前删除 8712，重加 8712 时不应复活旧探测结果
+    const slowProbe = hooks.probeBackendHealth(8712);
+    assert.equal(hooks.removeBackend(8712).ok, true);
+    releaseSlow8712Health?.();
+    await slowProbe;
+    assert.equal(hooks.upsertBackend({ port: 8712, name: "新8712" }).ok, true);
+    const readded = hooks.getBackendsState().items.find((i) => i.port === 8712);
+    assert.equal(readded.health, null);
+
+    // 3. 编辑端口 8711 -> 8715 自动迁移当前会话绑定与默认端口
+    assert.equal(hooks.setDefaultBackend(8711).ok, true);
+    assert.equal(hooks.upsertBackend({ originalPort: 8711, port: 8715, name: "新云主机" }).ok, true);
+    assert.equal(hooks.getActivePort(), 8715);
+    assert.equal(hooks.getBackendsState().defaultPort, 8715);
+    assert.equal(hooks.getBackendsState().boundPort, 8715);
+
+    // 4. 在后端面板「别名」输入框聚焦时触发 renderHud()，焦点保持在别名框而不跳回端口框
+    hooks.toggleBackendsPanel();
+    await new Promise((r) => setTimeout(r, 10));
+    const hud = doc.getElementById("gemini-watch-hud");
+    const nameInput = hud.querySelector(".gw-backend-name-input");
+    assert.ok(nameInput);
+    nameInput.focus();
+    assert.equal(doc.activeElement, nameInput);
+    hooks.renderHud();
+    assert.ok(doc.activeElement?.classList?.contains("gw-backend-name-input"));
+  } finally {
+    env.cleanup();
   }
 });

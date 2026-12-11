@@ -1,7 +1,7 @@
 import { APP, BODY, COPY, RESPONSE, STOP } from "./dom.mjs";
 import { renderHud } from "./hud.mjs";
 import { markdownOf } from "./markdown.mjs";
-import { deliverReply } from "./relay.mjs";
+import { deliverReply, getActivePort } from "./relay.mjs";
 
 const SETTLE_MS = 800;
 const BACKGROUND_SETTLE_MS = 2000;
@@ -66,6 +66,7 @@ export function schedule(delay = 100) {
 }
 
 async function dispatchReplyPipeline(payload) {
+  const targetPort = getActivePort();
   for (const hook of beforeReplySendHooks) {
     try {
       await hook(payload);
@@ -77,7 +78,7 @@ async function dispatchReplyPipeline(payload) {
   const tasks = [];
   if (payload.skipDeliver !== true) {
     tasks.push(
-      deliverReply(payload).catch((error) => {
+      deliverReply(payload, targetPort).catch((error) => {
         console.warn("[gemini-watch]", error?.message ?? error);
       }),
     );

@@ -1903,3 +1903,31 @@ test("resolveDefaultPatchScanDirs detects Windows browser default download direc
   });
   assert.deepEqual(fallbackDirs, ["~/Downloads"]);
 });
+
+test("GET /health reports hostname, platform, and optional GEMINI_WATCH_LABEL", async () => {
+  const stateDir = makeTempDir("gw-health-label-");
+  const relay = await startInProcessRelay({
+    stateDir,
+    env: {
+      ...process.env,
+      GEMINI_WATCH_STATE_DIR: stateDir,
+      GEMINI_WATCH_LABEL: "  cloud-gpu\n01  ",
+    },
+  });
+  try {
+    const res = await rawHttpRequest({ port: relay.port, reqPath: "/health" });
+    assert.equal(res.status, 200);
+    const body = JSON.parse(res.text);
+    assert.equal(body.ok, true);
+    assert.equal(body.hostname, os.hostname());
+    assert.equal(body.platform, process.platform);
+    assert.equal(body.label, "cloud-gpu 01");
+
+    const rootRes = await rawHttpRequest({ port: relay.port, reqPath: "/" });
+    assert.equal(rootRes.status, 200);
+    assert.match(rootRes.text, /label:\s+cloud-gpu 01/);
+  } finally {
+    await relay.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

@@ -930,6 +930,150 @@ export function ensureHudStyle() {
       display: inline-flex;
       align-items: center;
     }
+    #${HUD_ID} .gw-backend-dock {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-variant-numeric: tabular-nums;
+    }
+    #${HUD_ID} .gw-backend-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      flex: none;
+      background: #80868b;
+    }
+    #${HUD_ID} .gw-backend-online {
+      background: #1e8e3e;
+    }
+    #${HUD_ID}.gw-dark .gw-backend-online {
+      background: #81c995;
+    }
+    #${HUD_ID} .gw-backend-offline {
+      background: #d93025;
+    }
+    #${HUD_ID}.gw-dark .gw-backend-offline {
+      background: #f28b82;
+    }
+    #${HUD_ID} .gw-backend-card {
+      width: min(440px, calc(100vw - 32px));
+    }
+    #${HUD_ID} .gw-backend-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    #${HUD_ID} .gw-backend-binding {
+      margin-top: 6px;
+      padding: 5px 8px;
+      border-radius: 8px;
+      background: rgba(31, 31, 31, 0.04);
+      font-size: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    #${HUD_ID}.gw-dark .gw-backend-binding {
+      background: rgba(255, 255, 255, 0.06);
+    }
+    #${HUD_ID} .gw-backend-list {
+      margin-top: 8px;
+      max-height: 240px;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-right: 2px;
+    }
+    #${HUD_ID} .gw-backend-item {
+      padding: 7px 9px;
+      border-radius: 10px;
+      border: 1px solid rgba(31, 31, 31, 0.14);
+      background: rgba(31, 31, 31, 0.025);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    #${HUD_ID}.gw-dark .gw-backend-item {
+      border-color: rgba(255, 255, 255, 0.15);
+      background: rgba(255, 255, 255, 0.04);
+    }
+    #${HUD_ID} .gw-backend-item.gw-backend-active {
+      border-color: rgba(11, 87, 208, 0.45);
+      background: rgba(11, 87, 208, 0.06);
+    }
+    #${HUD_ID}.gw-dark .gw-backend-item.gw-backend-active {
+      border-color: rgba(168, 199, 250, 0.48);
+      background: rgba(168, 199, 250, 0.1);
+    }
+    #${HUD_ID} .gw-backend-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    #${HUD_ID} .gw-backend-item-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    #${HUD_ID} .gw-backend-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #${HUD_ID} .gw-backend-badge {
+      font-size: 10px;
+      font-weight: 500;
+      padding: 1px 5px;
+      border-radius: 999px;
+      border: 1px solid rgba(31, 31, 31, 0.18);
+      opacity: 0.82;
+      flex: none;
+    }
+    #${HUD_ID}.gw-dark .gw-backend-badge {
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+    #${HUD_ID} .gw-backend-badge-active {
+      border-color: #0b57d0;
+      color: #0b57d0;
+      opacity: 1;
+    }
+    #${HUD_ID}.gw-dark .gw-backend-badge-active {
+      border-color: #a8c7fa;
+      color: #a8c7fa;
+    }
+    #${HUD_ID} .gw-backend-item-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex: none;
+    }
+    #${HUD_ID} .gw-backend-item-meta {
+      font-size: 11px;
+      opacity: 0.76;
+      padding-left: 13px;
+      word-break: break-all;
+    }
+    #${HUD_ID} .gw-backend-form {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    #${HUD_ID} .gw-backend-port-input {
+      width: 108px;
+      flex: 0 0 108px;
+    }
+    #${HUD_ID} .gw-backend-name-input {
+      flex: 1;
+      min-width: 0;
+    }
   `;
   if (typeof GM_addStyle === "function") {
     GM_addStyle(css);
@@ -1074,15 +1218,20 @@ export function renderHud() {
   let restoreSelStart = null;
   let restoreSelEnd = null;
   const activeEl = document.activeElement;
-  if (
-    activeEl &&
-    hudRoot &&
-    (activeEl.className === "gw-pack-search" || activeEl.className === "gw-pack-input")
-  ) {
+  const focusableInputClasses = [
+    "gw-backend-port-input",
+    "gw-backend-name-input",
+    "gw-pack-search",
+    "gw-pack-input",
+  ];
+  const matchedFocusCls = activeEl
+    ? focusableInputClasses.find((cls) => activeEl.classList?.contains(cls))
+    : null;
+  if (activeEl && hudRoot && matchedFocusCls) {
     let cur = activeEl.parentElement;
     while (cur) {
       if (cur === hudRoot) {
-        restoreInputCls = activeEl.className;
+        restoreInputCls = matchedFocusCls;
         restoreSelStart =
           typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
         restoreSelEnd = typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
@@ -1092,7 +1241,7 @@ export function renderHud() {
     }
   }
   const savedScrolls = [];
-  for (const sel of [".gw-pack-list", ".gw-patch-list"]) {
+  for (const sel of [".gw-pack-list", ".gw-patch-list", ".gw-backend-list"]) {
     const el = hudRoot.querySelector?.(sel);
     if (el && typeof el.scrollTop === "number" && el.scrollTop > 0) {
       savedScrolls.push([sel, el.scrollTop]);

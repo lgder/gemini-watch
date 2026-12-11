@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import { DEFAULT_MAX_BODY_BYTES, errorCode } from "./config.mjs";
 import { appendJsonl, tokenMatches } from "./storage.mjs";
 
@@ -211,6 +212,9 @@ export function createRouter({
         pid: process.pid,
         uptime_s: Math.round((Date.now() - startedAt) / 1000),
         port: config.port,
+        hostname: os.hostname(),
+        platform: config.platform || process.platform,
+        label: config.label ?? null,
         state_dir: config.stateDir,
         userscript: config.userscriptPath,
         replies_jsonl: config.repliesJsonlPath,
@@ -234,6 +238,7 @@ export function createRouter({
       const lines = [
         "gemini-watch relay",
         "",
+        ...(config.label ? [`label:       ${config.label}`] : []),
         `health:      ${base}/health`,
         `userscript:  ${base}/gemini-watch.user.js`,
         `token:       ${base}/api/token`,
