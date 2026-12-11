@@ -66,6 +66,9 @@ export function createRepoRegistry({
   configPath,
   defaultCwd,
   allowedRoots,
+  allowNonSystemDrives = false,
+  platform = process.platform,
+  env = process.env,
   scanRoots = PACK_DEFAULT_SCAN_ROOTS,
   presets = DEFAULT_PACK_PRESETS,
   log = () => {},
@@ -237,6 +240,9 @@ export function createRepoRegistry({
     return resolveDirInsideRoots(rawPath, {
       defaultCwd: overrides.defaultCwd ?? defaultCwd,
       allowedRoots: overrides.allowedRoots ?? allowedRoots,
+      platform: overrides.platform ?? platform,
+      allowNonSystemDrives: overrides.allowNonSystemDrives ?? allowNonSystemDrives,
+      env: overrides.env ?? env,
     });
   }
 
@@ -435,6 +441,8 @@ export function createRepoRegistry({
       configPath,
       defaultCwd,
       allowedRoots: [...allowedRoots],
+      allowNonSystemDrives,
+      platform,
       scanRoots: [...scanRoots],
     }),
   };

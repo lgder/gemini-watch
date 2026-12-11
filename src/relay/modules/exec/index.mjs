@@ -18,13 +18,24 @@ export const EXEC_MAX_COMMAND_BYTES = 8 * 1024;
 
 export { decodeUtf8BufferSafe };
 
-export function resolveExecCwd(rawCwd, { defaultCwd, allowedRoots, platform = process.platform } = {}) {
+export function resolveExecCwd(
+  rawCwd,
+  {
+    defaultCwd,
+    allowedRoots,
+    platform = process.platform,
+    allowNonSystemDrives = false,
+    env = process.env,
+  } = {},
+) {
   const effectiveDefault = defaultCwd ?? os.homedir();
   const effectiveRoots = allowedRoots ?? [effectiveDefault];
   return resolveDirInsideRoots(rawCwd, {
     defaultCwd: effectiveDefault,
     allowedRoots: effectiveRoots,
     platform,
+    allowNonSystemDrives,
+    env,
   });
 }
 
@@ -40,6 +51,9 @@ export default {
       os.homedir(),
       { platform },
     );
+    const hasExplicitExecAllowedRoots =
+      typeof env.EXEC_ALLOWED_ROOTS === "string" && env.EXEC_ALLOWED_ROOTS.trim().length > 0;
+    const allowNonSystemDrives = platform === "win32" && !hasExplicitExecAllowedRoots;
     const allowedRoots = parseAllowedRoots(env.EXEC_ALLOWED_ROOTS, defaultCwd, { platform });
     const timeoutMsDefault = clampInt(
       env.EXEC_TIMEOUT_MS,
@@ -129,7 +143,13 @@ export default {
           return;
         }
 
-        const cwdCheck = resolveExecCwd(body?.cwd, { defaultCwd, allowedRoots, platform });
+        const cwdCheck = resolveExecCwd(body?.cwd, {
+          defaultCwd,
+          allowedRoots,
+          platform,
+          allowNonSystemDrives,
+          env,
+        });
         if (!cwdCheck.ok) {
           ctx.log("exec_rejected", { error: cwdCheck.error, cwd: cwdCheck.cwd });
           ctx.http.sendJSON(res, cwdCheck.status, {

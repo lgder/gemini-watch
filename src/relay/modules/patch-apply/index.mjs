@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   clampInt,
   errorCode,
@@ -10,11 +10,13 @@ import {
   findExecutableInPath,
   getEnvValueCaseInsensitive,
   isInsideRoot,
+  isWindowsNonSystemDrivePath,
   parsePathListEnv,
   pathKey,
   realpathOrResolved,
   shortenHomePath,
   stripMatchingQuotes,
+  stripWindowsExtendedPrefix,
 } from "../../core/config.mjs";
 import { resolveExecShell, runGitBuffer, runShellCommand } from "../../core/process.mjs";
 import { deriveArchiveStem } from "../../core/repo-registry.mjs";
@@ -25,6 +27,225 @@ export const PATCH_DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 export const PATCH_SCAN_MAX_FILES = 30;
 const MAKE_DEFAULT_TIMEOUT_MS = 90000;
 const MAKE_MAX_TIMEOUT_MS = 120000;
+const WINDOWS_SCAN_DIRS_CACHE_TTL_MS = 5000;
+
+export function expandWindowsEnvVars(rawValue, env = process.env, homeDir = os.homedir()) {
+  return String(rawValue ?? "").replace(/%([^%]+)%/g, (full, name) => {
+    const val = getEnvValueCaseInsensitive(env, name, "win32");
+    if (typeof val === "string" && val.length > 0) return val;
+    if (name.toLowerCase() === "userprofile" && homeDir) return homeDir;
+    return full;
+  });
+}
+
+export function parseWindowsRegQueryValue(stdout) {
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    const match = line.match(/^\s*\S+\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/i);
+    if (match && match[1]) {
+      return match[1].trim();
+    }
+  }
+  return null;
+}
+
+function defaultQueryWindowsDownloadsDir({ env = process.env, homeDir = os.homedir() } = {}) {
+  const keyPath = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
+  const valueNames = [
+    "{374DE290-123F-4565-9164-39C4925E467B}",
+    "{7D83EE9B-2244-4E70-B1F5-5393042AF1E4}",
+  ];
+  for (const valueName of valueNames) {
+    try {
+      const res = spawnSync("reg.exe", ["query", keyPath, "/v", valueName], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 2000,
+      });
+      if (res.status !== 0 || !res.stdout) continue;
+      const raw = parseWindowsRegQueryValue(res.stdout);
+      if (raw) {
+        const expanded = expandWindowsEnvVars(raw, env, homeDir).trim();
+        if (expanded) return expanded;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+function readJsonQuiet(filePath, readFileSync) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectChromiumDownloadDirs(userDataDir, { readFileSync }) {
+  const out = [];
+  const profileNames = [];
+  const addProfile = (name) => {
+    if (typeof name === "string" && name.trim() && !profileNames.includes(name.trim())) {
+      profileNames.push(name.trim());
+    }
+  };
+  const localState = readJsonQuiet(path.win32.join(userDataDir, "Local State"), readFileSync);
+  if (Array.isArray(localState?.profile?.last_active_profiles)) {
+    for (const prof of localState.profile.last_active_profiles) addProfile(prof);
+  }
+  addProfile(localState?.profile?.last_used);
+  addProfile("Default");
+
+  for (const prof of profileNames) {
+    const prefs = readJsonQuiet(path.win32.join(userDataDir, prof, "Preferences"), readFileSync);
+    const dir = prefs?.download?.default_directory;
+    if (typeof dir === "string" && dir.trim()) {
+      out.push(dir.trim());
+    }
+  }
+  return out;
+}
+
+function collectFirefoxDownloadDirs(firefoxRoot, { readFileSync }) {
+  let iniText;
+  try {
+    iniText = readFileSync(path.win32.join(firefoxRoot, "profiles.ini"), "utf8");
+  } catch {
+    return [];
+  }
+  const profileDirs = [];
+  let section = "";
+  let currentPath = "";
+  let currentRelative = true;
+  let currentDefault = false;
+
+  const commitProfile = () => {
+    if (section.toLowerCase().startsWith("profile") && currentDefault && currentPath) {
+      const full = currentRelative ? path.win32.join(firefoxRoot, currentPath) : currentPath;
+      if (!profileDirs.includes(full)) profileDirs.push(full);
+    }
+    currentPath = "";
+    currentRelative = true;
+    currentDefault = false;
+  };
+
+  for (const rawLine of String(iniText).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[") && line.endsWith("]")) {
+      commitProfile();
+      section = line.slice(1, -1).trim();
+      continue;
+    }
+    const eqIdx = line.indexOf("=");
+    if (eqIdx < 0) continue;
+    const key = line.slice(0, eqIdx).trim().toLowerCase();
+    const val = line.slice(eqIdx + 1).trim();
+    if (section.toLowerCase().startsWith("install") && key === "default" && val) {
+      const full = path.win32.isAbsolute(val) ? val : path.win32.join(firefoxRoot, val);
+      if (!profileDirs.includes(full)) profileDirs.unshift(full);
+    } else if (section.toLowerCase().startsWith("profile")) {
+      if (key === "path") currentPath = val;
+      else if (key === "isrelative") currentRelative = val !== "0";
+      else if (key === "default") currentDefault = val === "1";
+    }
+  }
+  commitProfile();
+
+  const out = [];
+  for (const profDir of profileDirs) {
+    let prefsJs;
+    try {
+      prefsJs = readFileSync(path.win32.join(profDir, "prefs.js"), "utf8");
+    } catch {
+      continue;
+    }
+    const folderListMatch = prefsJs.match(
+      /user_pref\(\s*["']browser\.download\.folderList["']\s*,\s*(\d+)\s*\)/,
+    );
+    if (!folderListMatch || Number(folderListMatch[1]) !== 2) continue;
+    const dirMatch = prefsJs.match(
+      /user_pref\(\s*["']browser\.download\.dir["']\s*,\s*"((?:\\.|[^"\\])*)"\s*\)/,
+    );
+    if (dirMatch && dirMatch[1]) {
+      const unescaped = dirMatch[1].replace(/\\(["\\])/g, "$1").trim();
+      if (unescaped) out.push(unescaped);
+    }
+  }
+  return out;
+}
+
+export function resolveDefaultPatchScanDirs({
+  platform = process.platform,
+  env = process.env,
+  homeDir = os.homedir(),
+  readFileSync = fs.readFileSync,
+  statSync = fs.statSync,
+  queryWindowsDownloadsDir = defaultQueryWindowsDownloadsDir,
+} = {}) {
+  if (platform !== "win32") {
+    return [...PATCH_DEFAULT_SCAN_DIRS];
+  }
+
+  const localAppData =
+    getEnvValueCaseInsensitive(env, "LOCALAPPDATA", "win32") ||
+    path.win32.join(homeDir, "AppData", "Local");
+  const appData =
+    getEnvValueCaseInsensitive(env, "APPDATA", "win32") ||
+    path.win32.join(homeDir, "AppData", "Roaming");
+
+  const candidates = [];
+
+  // 1. 浏览器默认下载目录（Chrome / Edge / Brave / Chromium / Vivaldi / Firefox）
+  const chromiumUserDataDirs = [
+    path.win32.join(localAppData, "Google", "Chrome", "User Data"),
+    path.win32.join(localAppData, "Microsoft", "Edge", "User Data"),
+    path.win32.join(localAppData, "BraveSoftware", "Brave-Browser", "User Data"),
+    path.win32.join(localAppData, "Chromium", "User Data"),
+    path.win32.join(localAppData, "Vivaldi", "User Data"),
+  ];
+  for (const userDataDir of chromiumUserDataDirs) {
+    candidates.push(...collectChromiumDownloadDirs(userDataDir, { readFileSync }));
+  }
+  candidates.push(
+    ...collectFirefoxDownloadDirs(path.win32.join(appData, "Mozilla", "Firefox"), { readFileSync }),
+  );
+
+  // 2. Windows 已知文件夹 Downloads（注册表 User Shell Folders，适配移动过下载目录的情况）
+  try {
+    const winDownloads = queryWindowsDownloadsDir({ env, homeDir });
+    if (typeof winDownloads === "string" && winDownloads.trim()) {
+      candidates.push(winDownloads.trim());
+    }
+  } catch {
+    /* ignore */
+  }
+
+  // 3. 标准回退目录 ~/Downloads
+  candidates.push(path.win32.join(homeDir, "Downloads"));
+
+  const seen = new Set();
+  const existing = [];
+  for (const rawDir of candidates) {
+    const withEnv = expandWindowsEnvVars(rawDir, env, homeDir).trim();
+    if (!withEnv) continue;
+    const expanded = expandHomePath(withEnv, homeDir, { platform: "win32", homeDir });
+    const key = pathKey(expanded, "win32");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      if (statSync(expanded).isDirectory()) {
+        existing.push(expanded);
+      }
+    } catch {
+      /* skip non-existent candidate */
+    }
+  }
+
+  return existing.length > 0 ? existing : [...PATCH_DEFAULT_SCAN_DIRS];
+}
 
 function unquoteGitPath(raw) {
   const trimmed = String(raw ?? "").trim();
@@ -1052,16 +1273,16 @@ export async function applyPatchToRepo({
 
 export function deleteAllowedPatchFile(
   rawFilePath,
-  { scanDirs = PATCH_DEFAULT_SCAN_DIRS, defaultCwd = os.homedir() } = {},
+  { scanDirs = PATCH_DEFAULT_SCAN_DIRS, defaultCwd = os.homedir(), platform = process.platform } = {},
 ) {
   if (typeof rawFilePath !== "string" || !rawFilePath.trim()) {
     return { ok: false, deleted: false, status: 400, error: "empty_file_path", file_path: "" };
   }
-  const expanded = expandHomePath(rawFilePath.trim(), defaultCwd);
+  const expanded = expandHomePath(rawFilePath.trim(), defaultCwd, { platform });
   const baseName = path.basename(expanded);
   if (
     !/\.(?:patch|diff)$/i.test(baseName) ||
-    (process.platform === "win32" && baseName.includes(":"))
+    (platform === "win32" && baseName.includes(":"))
   ) {
     return {
       ok: false,
@@ -1073,12 +1294,13 @@ export function deleteAllowedPatchFile(
   }
   const scanRoots = [];
   for (const dir of scanDirs) {
-    const resolved = realpathOrResolved(expandHomePath(dir, defaultCwd));
+    const resolved = realpathOrResolved(expandHomePath(dir, defaultCwd, { platform }), { platform });
     if (!scanRoots.includes(resolved)) scanRoots.push(resolved);
   }
   let parentReal;
   try {
     parentReal = fs.realpathSync(path.dirname(expanded));
+    if (platform === "win32") parentReal = stripWindowsExtendedPrefix(parentReal);
   } catch {
     return {
       ok: true,
@@ -1090,7 +1312,7 @@ export function deleteAllowedPatchFile(
     };
   }
   const candidateInRealParent = path.join(parentReal, baseName);
-  if (!scanRoots.some((root) => isInsideRoot(candidateInRealParent, root))) {
+  if (!scanRoots.some((root) => isInsideRoot(candidateInRealParent, root, { platform }))) {
     return {
       ok: false,
       deleted: false,
@@ -1135,6 +1357,7 @@ export function deleteAllowedPatchFile(
     let realFile;
     try {
       realFile = fs.realpathSync(candidateInRealParent);
+      if (platform === "win32") realFile = stripWindowsExtendedPrefix(realFile);
     } catch {
       return {
         ok: true,
@@ -1142,10 +1365,10 @@ export function deleteAllowedPatchFile(
         already_missing: true,
         status: 200,
         filename: baseName,
-        file_path: shortenHomePath(candidateInRealParent),
+        file_path: shortenHomePath(candidateInRealParent, { platform }),
       };
     }
-    if (!scanRoots.some((root) => isInsideRoot(realFile, root))) {
+    if (!scanRoots.some((root) => isInsideRoot(realFile, root, { platform }))) {
       return {
         ok: false,
         deleted: false,
@@ -1389,7 +1612,8 @@ export default {
   order: 40,
   register(ctx) {
     const env = ctx.config.env;
-    const scanDirs = parsePathListEnv(env.PATCH_SCAN_DIRS, PATCH_DEFAULT_SCAN_DIRS);
+    const platform = ctx.config.platform ?? process.platform;
+    const explicitScanDirs = parsePathListEnv(env.PATCH_SCAN_DIRS, [], { platform });
     const maxBytes = clampInt(
       env.PATCH_MAX_BYTES,
       64 * 1024,
@@ -1398,12 +1622,26 @@ export default {
     );
     const appliedLogPath = ctx.config.patchAppliedJsonlPath;
     const defaultCwd = ctx.config.defaultCwd;
+    let cachedDefaultScanDirs = null;
+    let cachedDefaultScanDirsAt = 0;
 
-    function allowedPatchFileRoots() {
+    function getScanDirs() {
+      if (explicitScanDirs.length > 0) return explicitScanDirs;
+      const now = Date.now();
+      if (!cachedDefaultScanDirs || now - cachedDefaultScanDirsAt > WINDOWS_SCAN_DIRS_CACHE_TTL_MS) {
+        cachedDefaultScanDirs = resolveDefaultPatchScanDirs({ platform, env });
+        cachedDefaultScanDirsAt = now;
+      }
+      return cachedDefaultScanDirs;
+    }
+
+    function allowedPatchFileRoots(scanDirs = getScanDirs()) {
       const repoCfg = ctx.repos.getConfig();
       const roots = [...repoCfg.allowedRoots];
       for (const dir of scanDirs) {
-        const resolved = realpathOrResolved(expandHomePath(dir, defaultCwd));
+        const resolved = realpathOrResolved(expandHomePath(dir, defaultCwd, { platform }), {
+          platform,
+        });
         if (!roots.includes(resolved)) roots.push(resolved);
       }
       return roots;
@@ -1413,15 +1651,20 @@ export default {
       if (typeof rawFilePath !== "string" || !rawFilePath.trim()) {
         return { ok: false, status: 400, error: "empty_file_path" };
       }
-      const expanded = expandHomePath(rawFilePath, defaultCwd);
+      const expanded = expandHomePath(rawFilePath, defaultCwd, { platform });
       let realFile;
       try {
         realFile = fs.realpathSync(expanded);
+        if (platform === "win32") realFile = stripWindowsExtendedPrefix(realFile);
       } catch {
         return { ok: false, status: 404, error: "patch_file_not_found", file_path: rawFilePath };
       }
       const roots = allowedPatchFileRoots();
-      if (!roots.some((root) => isInsideRoot(realFile, root))) {
+      const allowedByRoot = roots.some((root) => isInsideRoot(realFile, root, { platform }));
+      const allowedByDrive =
+        Boolean(ctx.config.packAllowNonSystemDrives) &&
+        isWindowsNonSystemDrivePath(realFile, { env, platform, fallbackPath: defaultCwd });
+      if (!allowedByRoot && !allowedByDrive) {
         return { ok: false, status: 403, error: "patch_file_not_allowed", file_path: rawFilePath };
       }
       let st;
@@ -1441,7 +1684,7 @@ export default {
         return {
           ok: true,
           filename: path.basename(realFile),
-          file_path: shortenHomePath(realFile),
+          file_path: shortenHomePath(realFile, { platform }),
           resolved_file: realFile,
           size: st.size,
           mtime_ms: st.mtimeMs,
@@ -1452,11 +1695,11 @@ export default {
       }
     }
 
-    function scanPatchFilesInDirs() {
+    function scanPatchFilesInDirs(scanDirs = getScanDirs()) {
       const found = [];
       const seen = new Set();
       for (const dir of scanDirs) {
-        const expanded = expandHomePath(dir, defaultCwd);
+        const expanded = expandHomePath(dir, defaultCwd, { platform });
         let entries;
         try {
           entries = fs.readdirSync(expanded, { withFileTypes: true });
@@ -1471,16 +1714,17 @@ export default {
           let st;
           try {
             real = fs.realpathSync(full);
+            if (platform === "win32") real = stripWindowsExtendedPrefix(real);
             st = fs.statSync(real);
           } catch {
             continue;
           }
-          const realKey = pathKey(real);
+          const realKey = pathKey(real, platform);
           if (!st.isFile() || seen.has(realKey)) continue;
           seen.add(realKey);
           found.push({
             filename: ent.name,
-            file_path: shortenHomePath(real),
+            file_path: shortenHomePath(real, { platform }),
             resolved: real,
             size: st.size,
             mtime_ms: st.mtimeMs,
@@ -1663,7 +1907,7 @@ export default {
         "/api/patches/make-all",
         "/api/patches/open-terminal",
       ],
-      scan_dirs: scanDirs,
+      scan_dirs: getScanDirs(),
       max_bytes: maxBytes,
       applied_jsonl: appliedLogPath,
     }));
@@ -1678,7 +1922,8 @@ export default {
         const gitRepos = listing.items
           .filter((i) => i.exists && i.is_git && !i.is_bare_git)
           .map((r) => formatRepoSummary({ ...r, stem: deriveArchiveStem(r.resolved) }));
-        const scanned = scanPatchFilesInDirs();
+        const activeScanDirs = getScanDirs();
+        const scanned = scanPatchFilesInDirs(activeScanDirs);
         const patches = [];
         for (const file of scanned) {
           const inspected = await inspectSinglePatchItem(
@@ -1689,7 +1934,9 @@ export default {
         }
         ctx.http.sendJSON(res, 200, {
           ok: true,
-          scan_dirs: scanDirs.map((d) => shortenHomePath(expandHomePath(d, defaultCwd))),
+          scan_dirs: activeScanDirs.map((d) =>
+            shortenHomePath(expandHomePath(d, defaultCwd, { platform }), { platform }),
+          ),
           patches,
           repos: gitRepos,
         });
@@ -1903,8 +2150,9 @@ export default {
           ctx.http.sendJSON(res, 400, { ok: false, error: "empty_file_paths" });
           return;
         }
+        const activeScanDirs = getScanDirs();
         const results = uniquePaths.map((fp) =>
-          deleteAllowedPatchFile(fp, { scanDirs, defaultCwd }),
+          deleteAllowedPatchFile(fp, { scanDirs: activeScanDirs, defaultCwd, platform }),
         );
         const deletedCount = results.filter((r) => r.deleted).length;
         const missingCount = results.filter((r) => r.already_missing).length;

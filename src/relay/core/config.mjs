@@ -177,9 +177,40 @@ export function errorCode(err) {
   return String(err.code || err.message || err).slice(0, 120);
 }
 
+export function getWindowsSystemDrive(env = process.env, fallbackPath = "") {
+  const raw =
+    getEnvValueCaseInsensitive(env, "SystemDrive", "win32") ||
+    getEnvValueCaseInsensitive(env, "SystemRoot", "win32") ||
+    fallbackPath ||
+    "C:";
+  const match = String(raw).trim().match(/^([a-zA-Z]):/);
+  return match ? `${match[1].toUpperCase()}:` : "C:";
+}
+
+export function isWindowsNonSystemDrivePath(
+  targetPath,
+  { env = process.env, platform = process.platform, fallbackPath = "" } = {},
+) {
+  if (platform !== "win32") return false;
+  const cleaned = stripWindowsExtendedPrefix(String(targetPath ?? "").trim());
+  const match = cleaned.match(/^([a-zA-Z]):[\\/]/);
+  if (!match) return false;
+  const drive = `${match[1].toUpperCase()}:`;
+  return drive !== getWindowsSystemDrive(env, fallbackPath);
+}
+
 export function resolveDirInsideRoots(
   rawCwd,
-  { defaultCwd, allowedRoots, platform = process.platform },
+  {
+    defaultCwd,
+    allowedRoots,
+    platform = process.platform,
+    allowNonSystemDrives = false,
+    env = process.env,
+    homeDir = os.homedir(),
+    statSync = fs.statSync,
+    resolveRealpath = null,
+  },
 ) {
   let candidate;
   if (typeof rawCwd === "string" && rawCwd.trim() !== "") {
@@ -190,23 +221,31 @@ export function resolveDirInsideRoots(
     if (platform === "win32" && isDriveRelativeWindowsPath(unquoted)) {
       return { ok: false, status: 400, error: "bad_cwd", cwd: rawCwd };
     }
-    candidate = expandHomePath(unquoted, defaultCwd, { platform });
+    candidate = expandHomePath(unquoted, defaultCwd, { platform, homeDir });
   } else {
     candidate = pathModFor(platform).resolve(defaultCwd);
   }
 
   let realCwd;
   try {
-    if (!fs.statSync(candidate).isDirectory()) {
+    if (!statSync(candidate).isDirectory()) {
       return { ok: false, status: 400, error: "bad_cwd", cwd: candidate };
     }
-    realCwd = realpathOrResolved(candidate, { platform });
+    realCwd = resolveRealpath
+      ? resolveRealpath(candidate)
+      : realpathOrResolved(candidate, { platform });
   } catch {
     return { ok: false, status: 400, error: "bad_cwd", cwd: candidate };
   }
 
   const realRoots = allowedRoots.map((root) => realpathOrResolved(root, { platform }));
-  if (!realRoots.some((rootReal) => isInsideRoot(realCwd, rootReal, { platform }))) {
+  const insideAllowedRoot = realRoots.some((rootReal) =>
+    isInsideRoot(realCwd, rootReal, { platform }),
+  );
+  const allowedByDrive =
+    allowNonSystemDrives &&
+    isWindowsNonSystemDrivePath(realCwd, { env, platform, fallbackPath: defaultCwd });
+  if (!insideAllowedRoot && !allowedByDrive) {
     return {
       ok: false,
       status: 403,
@@ -410,11 +449,19 @@ export function loadConfig(options = {}) {
     os.homedir(),
     { platform },
   );
-  const packAllowedRoots = parseAllowedRoots(
-    options.packAllowedRoots ?? env.PACK_ALLOWED_ROOTS ?? env.EXEC_ALLOWED_ROOTS,
-    defaultCwd,
-    { platform },
-  );
+  const rawPackAllowedRoots =
+    options.packAllowedRoots ?? env.PACK_ALLOWED_ROOTS ?? env.EXEC_ALLOWED_ROOTS;
+  const hasExplicitPackAllowedRoots =
+    typeof rawPackAllowedRoots === "string" && rawPackAllowedRoots.trim().length > 0;
+  const packAllowNonSystemDrives = platform === "win32" && !hasExplicitPackAllowedRoots;
+  const packAllowedRoots = parseAllowedRoots(rawPackAllowedRoots, defaultCwd, { platform });
+  if (packAllowNonSystemDrives && repoRoot) {
+    const resolvedRepoRoot = realpathOrResolved(repoRoot, { platform });
+    const repoKey = pathKey(resolvedRepoRoot, platform);
+    if (!packAllowedRoots.some((root) => pathKey(root, platform) === repoKey)) {
+      packAllowedRoots.push(resolvedRepoRoot);
+    }
+  }
   const packScanRoots = parsePathListEnv(
     options.packScanRoots ?? env.PACK_SCAN_ROOTS,
     PACK_DEFAULT_SCAN_ROOTS,
@@ -433,6 +480,7 @@ export function loadConfig(options = {}) {
     userscriptPath,
     defaultCwd,
     packAllowedRoots,
+    packAllowNonSystemDrives,
     packScanRoots,
     tokenPath: path.join(stateDir, "token"),
     pidPath: path.join(stateDir, "relay.pid"),

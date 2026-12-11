@@ -135,6 +135,9 @@ export async function createRelayServer(options = {}) {
     configPath: config.repoPacksConfigPath,
     defaultCwd: config.defaultCwd,
     allowedRoots: config.packAllowedRoots,
+    allowNonSystemDrives: config.packAllowNonSystemDrives,
+    platform: config.platform,
+    env: config.env,
     scanRoots: config.packScanRoots,
     log,
   });

@@ -13,7 +13,10 @@ import {
   expandHomePath,
   findExecutableInPath,
   isInsideRoot,
+  isWindowsNonSystemDrivePath,
+  loadConfig,
   parseAllowedRoots,
+  resolveDirInsideRoots,
   resolveStateDir,
   shortenHomePath,
 } from "../src/relay/core/config.mjs";
@@ -38,10 +41,13 @@ import { buildHandoffSummary } from "../src/relay/modules/handoff/index.mjs";
 import { packRepoArchive } from "../src/relay/modules/repo-pack/index.mjs";
 import {
   applyPatchToRepo,
+  expandWindowsEnvVars,
   hasMakeAllTarget,
   identifyPatchTarget,
   inspectPatchForRepo,
   parsePatchMetadata,
+  parseWindowsRegQueryValue,
+  resolveDefaultPatchScanDirs,
   resolveTerminalLaunch,
 } from "../src/relay/modules/patch-apply/index.mjs";
 
@@ -1696,4 +1702,187 @@ test("Relay auto-discovers external modules from stateDir/modules/relay and GEMI
     await relay.stop();
     fs.rmSync(work, { recursive: true, force: true });
   }
+});
+
+test("Windows non-system drive repo paths are allowed by default while system drive boundaries remain enforced", () => {
+  const winEnv = { SystemDrive: "C:", SystemRoot: "C:\\Windows" };
+  assert.equal(
+    isWindowsNonSystemDrivePath("E:\\repo\\gemini-watch", { platform: "win32", env: winEnv }),
+    true,
+  );
+  assert.equal(
+    isWindowsNonSystemDrivePath("\\\\?\\e:\\repo\\gemini-watch", {
+      platform: "win32",
+      env: winEnv,
+    }),
+    true,
+  );
+  assert.equal(
+    isWindowsNonSystemDrivePath("C:\\Windows\\System32", { platform: "win32", env: winEnv }),
+    false,
+  );
+  assert.equal(
+    isWindowsNonSystemDrivePath("\\\\server\\share\\repo", { platform: "win32", env: winEnv }),
+    false,
+  );
+  assert.equal(
+    isWindowsNonSystemDrivePath("E:\\repo\\gemini-watch", { platform: "linux", env: winEnv }),
+    false,
+  );
+
+  const okDirStat = () => ({ isDirectory: () => true });
+
+  // 非系统盘 E:\repo\gemini-watch 默认放行
+  const allowedDrive = resolveDirInsideRoots("E:\\repo\\gemini-watch", {
+    defaultCwd: "C:\\Users\\Alice",
+    allowedRoots: ["C:\\Users\\Alice"],
+    platform: "win32",
+    allowNonSystemDrives: true,
+    env: winEnv,
+    homeDir: "C:\\Users\\Alice",
+    statSync: okDirStat,
+  });
+  assert.equal(allowedDrive.ok, true);
+  assert.equal(allowedDrive.cwd, "E:\\repo\\gemini-watch");
+
+  // 系统盘非允许目录（C:\Windows）仍被拒绝
+  const blockedSys = resolveDirInsideRoots("C:\\Windows", {
+    defaultCwd: "C:\\Users\\Alice",
+    allowedRoots: ["C:\\Users\\Alice"],
+    platform: "win32",
+    allowNonSystemDrives: true,
+    env: winEnv,
+    homeDir: "C:\\Users\\Alice",
+    statSync: okDirStat,
+  });
+  assert.equal(blockedSys.ok, false);
+  assert.equal(blockedSys.error, "cwd_not_allowed");
+
+  // 非系统盘上的软链逃逸到 C:\Windows 仍会被 realpath 校验拦截
+  const blockedSymlink = resolveDirInsideRoots("E:\\repo\\link-to-win", {
+    defaultCwd: "C:\\Users\\Alice",
+    allowedRoots: ["C:\\Users\\Alice"],
+    platform: "win32",
+    allowNonSystemDrives: true,
+    env: winEnv,
+    homeDir: "C:\\Users\\Alice",
+    statSync: okDirStat,
+    resolveRealpath: () => "C:\\Windows",
+  });
+  assert.equal(blockedSymlink.ok, false);
+  assert.equal(blockedSymlink.error, "cwd_not_allowed");
+
+  // 显式配置 PACK_ALLOWED_ROOTS 时关闭非系统盘自动放行
+  const cfgDefaultWin = loadConfig({
+    platform: "win32",
+    env: { SystemDrive: "C:", LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local" },
+    repoRoot: "E:\\repo\\gemini-watch",
+  });
+  assert.equal(cfgDefaultWin.packAllowNonSystemDrives, true);
+
+  const cfgExplicitWin = loadConfig({
+    platform: "win32",
+    env: {
+      SystemDrive: "C:",
+      LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local",
+      PACK_ALLOWED_ROOTS: "C:\\Users\\Alice",
+    },
+  });
+  assert.equal(cfgExplicitWin.packAllowNonSystemDrives, false);
+});
+
+test("resolveDefaultPatchScanDirs detects Windows browser default download directories and Known Folder Downloads", () => {
+  assert.deepEqual(resolveDefaultPatchScanDirs({ platform: "linux" }), ["~/Downloads"]);
+  assert.deepEqual(resolveDefaultPatchScanDirs({ platform: "darwin" }), ["~/Downloads"]);
+
+  assert.equal(
+    parseWindowsRegQueryValue(
+      "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders\r\n" +
+        "    {374DE290-123F-4565-9164-39C4925E467B}    REG_EXPAND_SZ    D:\\My Downloads\r\n",
+    ),
+    "D:\\My Downloads",
+  );
+  assert.equal(
+    expandWindowsEnvVars("%USERPROFILE%\\Downloads", {}, "C:\\Users\\Alice"),
+    "C:\\Users\\Alice\\Downloads",
+  );
+
+  const winEnv = {
+    LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local",
+    APPDATA: "C:\\Users\\Alice\\AppData\\Roaming",
+    USERPROFILE: "C:\\Users\\Alice",
+  };
+  const fakeFiles = new Map([
+    [
+      "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Local State",
+      JSON.stringify({ profile: { last_used: "Profile 2" } }),
+    ],
+    [
+      "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Profile 2\\Preferences",
+      JSON.stringify({ download: { default_directory: "E:\\BrowserDownloads" } }),
+    ],
+    [
+      "C:\\Users\\Alice\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Preferences",
+      JSON.stringify({ download: { default_directory: "e:\\browserdownloads" } }),
+    ],
+    [
+      "C:\\Users\\Alice\\AppData\\Roaming\\Mozilla\\Firefox\\profiles.ini",
+      "[Install123]\nDefault=Profiles/abc.default\n",
+    ],
+    [
+      "C:\\Users\\Alice\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\abc.default\\prefs.js",
+      'user_pref("browser.download.folderList", 2);\nuser_pref("browser.download.dir", "F:\\\\FFDownloads");\n',
+    ],
+  ]);
+  const existingDirs = new Set([
+    "e:\\browserdownloads",
+    "f:\\ffdownloads",
+    "d:\\win downloads",
+    "c:\\users\\alice\\downloads",
+  ]);
+  const dirs = resolveDefaultPatchScanDirs({
+    platform: "win32",
+    env: winEnv,
+    homeDir: "C:\\Users\\Alice",
+    readFileSync: (filePath) => {
+      const hit = fakeFiles.get(filePath);
+      if (hit === undefined) {
+        const err = new Error("ENOENT");
+        err.code = "ENOENT";
+        throw err;
+      }
+      return hit;
+    },
+    statSync: (dirPath) => {
+      if (existingDirs.has(String(dirPath).toLowerCase())) {
+        return { isDirectory: () => true };
+      }
+      const err = new Error("ENOENT");
+      err.code = "ENOENT";
+      throw err;
+    },
+    queryWindowsDownloadsDir: () => "D:\\Win Downloads",
+  });
+
+  assert.deepEqual(dirs, [
+    "E:\\BrowserDownloads",
+    "F:\\FFDownloads",
+    "D:\\Win Downloads",
+    "C:\\Users\\Alice\\Downloads",
+  ]);
+
+  // 全部候选目录均不存在时回退至 ~/Downloads
+  const fallbackDirs = resolveDefaultPatchScanDirs({
+    platform: "win32",
+    env: winEnv,
+    homeDir: "C:\\Users\\Alice",
+    readFileSync: () => {
+      throw new Error("ENOENT");
+    },
+    statSync: () => {
+      throw new Error("ENOENT");
+    },
+    queryWindowsDownloadsDir: () => null,
+  });
+  assert.deepEqual(fallbackDirs, ["~/Downloads"]);
 });

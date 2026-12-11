@@ -73,10 +73,12 @@ curl -fsS http://127.0.0.1:8710/health
 - **macOS**：默认登录 Shell（`$SHELL` 为 `zsh`/`bash` 时沿用，否则 `/bin/zsh -lc` 回退 `/bin/bash -lc`）
 - **Windows**：默认 PowerShell 优先（`pwsh` 回退 `powershell.exe`，使用 `-EncodedCommand` 与 UTF-8 输出）；如需切换为 Git Bash，可设置 `EXEC_SHELL="C:\Program Files\Git\bin\bash.exe"` 后重新运行 `pnpm run install-service`。
 
-### 多路径环境变量分隔符
+### 多路径环境变量与 Windows 默认适配
 
 - **Linux / macOS**：`EXEC_ALLOWED_ROOTS`、`PACK_ALLOWED_ROOTS`、`PACK_SCAN_ROOTS`、`PATCH_SCAN_DIRS` 支持 `:` 或 `,` 分隔。
 - **Windows**：支持 `;` 或 `,` 分隔（避免与 `C:\` 盘符冒号冲突），路径同时支持 `~/...` 与 `~\...`。
+- **Windows 非系统盘仓库路径**：未显式配置 `PACK_ALLOWED_ROOTS` / `EXEC_ALLOWED_ROOTS` 时，除用户主目录外默认放行非系统盘（如 `D:\`、`E:\repo\...`），同时保留对系统盘根目录（如 `C:\Windows`）的边界保护。
+- **Windows 补丁下载目录**：未显式配置 `PATCH_SCAN_DIRS` 时，自动读取 Chrome / Edge / Brave / Chromium / Vivaldi / Firefox 默认下载目录与 Windows `Downloads` 已知文件夹，再回退至 `~/Downloads`。
 
 ## 状态目录与迁移
 
