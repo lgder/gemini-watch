@@ -13,9 +13,9 @@ HEALTH_URL ?= http://127.0.0.1:8710/health
 help: ## List all available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_.:-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-all: lint test build ## Run full read-only checks, tests, and build
+all: lint test build deploy ## Run checks, tests, build, and deploy local service
 
-ci: all ## CI pipeline entry point (aligned with local all)
+ci: lint test build ## CI pipeline entry point (read-only checks, tests, and build)
 
 build: ## Bundle Tampermonkey userscript into dist/gemini-watch.user.js
 	node scripts/build-userscript.mjs
