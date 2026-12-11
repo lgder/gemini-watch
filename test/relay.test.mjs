@@ -55,7 +55,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RELAY_ENTRY = path.resolve(HERE, "..", "src", "relay", "index.mjs");
 
 function makeTempDir(prefix = "gw-test-") {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return process.platform === "win32" ? fs.realpathSync.native(dir) : dir;
 }
 
 function runGitSync(args, cwd) {
@@ -171,8 +172,8 @@ test("expandHomePath, isInsideRoot, clampInt, and decodeUtf8BufferSafe work as e
   assert.equal(isInsideRoot("/home/dev/..cache", "/home/dev"), true);
   assert.equal(isInsideRoot("/home/dev-other", "/home/dev"), false);
   assert.equal(isInsideRoot("/etc", "/home/dev"), false);
-  assert.deepEqual(parseAllowedRoots(":", home, { platform: "linux", homeDir: home }), [
-    path.posix.resolve(home),
+  assert.deepEqual(parseAllowedRoots(":", "/home/dev", { platform: "linux", homeDir: "/home/dev" }), [
+    path.posix.resolve("/home/dev"),
   ]);
 
   assert.equal(clampInt(null, 1, 20, 8), 8);
@@ -932,6 +933,7 @@ test("HTTP /api/patches/* covers downloads, inspect, apply, conflict block, hist
     execFileSync("git", ["init", "-q"], { cwd: dir });
     execFileSync("git", ["config", "user.email", "t@t.local"], { cwd: dir });
     execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: dir });
   };
   initGit(repoA);
   fs.writeFileSync(path.join(repoA, "app.txt"), "line1\nline2\nline3\n");
@@ -1524,8 +1526,11 @@ test("scripts/install.mjs renders valid Linux systemd, macOS launchd, and Window
     uninstall: false,
     migrate: true,
     noBuild: true,
+    autostart: null,
     help: false,
   });
+  assert.equal(parseCliArgs(["--autostart"]).autostart, true);
+  assert.equal(parseCliArgs(["--no-autostart"]).autostart, false);
   assert.equal(escapeSystemdValue('/opt/my "node"/100%'), '"/opt/my \\"node\\"/100%%"');
   assert.equal(escapeXml("a & b <c> \"d\" 'e'"), "a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;");
 
@@ -1578,12 +1583,24 @@ test("scripts/install.mjs renders valid Linux systemd, macOS launchd, and Window
     repoRoot: "C:\\Users\\Alice\\repo\\gemini-watch",
     userId: "S-1-5-21-12345-67890",
   });
+  assert.match(xml, /<Triggers \/>/);
+  assert.doesNotMatch(xml, /<LogonTrigger>/);
   assert.match(xml, /<DisallowStartIfOnBatteries>false<\/DisallowStartIfOnBatteries>/);
   assert.match(xml, /<StopIfGoingOnBatteries>false<\/StopIfGoingOnBatteries>/);
   assert.match(xml, /<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/);
   assert.match(xml, /<UserId>S-1-5-21-12345-67890<\/UserId>/);
   assert.match(xml, /conhost\.exe/);
   assert.match(xml, /--headless &quot;C:\\Program Files\\nodejs\\node\.exe&quot;/);
+
+  const xmlAutostart = renderWindowsTaskXml({
+    nodePath: "C:\\Program Files\\nodejs\\node.exe",
+    supervisorPath: "C:\\Users\\Alice\\AppData\\Local\\gemini-watch\\relay-supervisor.mjs",
+    repoRoot: "C:\\Users\\Alice\\repo\\gemini-watch",
+    userId: "S-1-5-21-12345-67890",
+    autostart: true,
+  });
+  assert.match(xmlAutostart, /<LogonTrigger>\r\n\s*<Enabled>true<\/Enabled>/);
+  assert.match(xmlAutostart, /<LogonTrigger>[\s\S]*<UserId>S-1-5-21-12345-67890<\/UserId>/);
 
   const bomBuf = encodeUtf16LeWithBom(xml);
   assert.equal(bomBuf[0], 0xff);

@@ -2,11 +2,13 @@
 /**
  * gemini-watch 跨平台后台服务安装器（幂等，重复执行安全）
  *
- *   node scripts/install.mjs             构建用户脚本、安装/重启本机后台服务并校验 /health
- *   node scripts/install.mjs --migrate   （Linux）若旧 chatgpt-watch-relay.service 仍在运行或启用，先停用再安装
- *   node scripts/install.mjs --dry-run   仅打印将执行的操作，不改动磁盘或系统服务
- *   node scripts/install.mjs --no-build  跳过构建 dist/gemini-watch.user.js（已存在时）
- *   node scripts/install.mjs --uninstall 停止并卸载后台服务（保留用户脚本与状态数据）
+ *   node scripts/install.mjs                构建用户脚本、安装/重启本机后台服务并校验 /health（Windows 默认不开机自启）
+ *   node scripts/install.mjs --autostart    （Windows）启用当前用户登录开机自启计划任务（LogonTrigger）
+ *   node scripts/install.mjs --no-autostart （Windows）显式关闭开机自启，仅注册按需后台任务（默认行为）
+ *   node scripts/install.mjs --migrate      （Linux）若旧 chatgpt-watch-relay.service 仍在运行或启用，先停用再安装
+ *   node scripts/install.mjs --dry-run      仅打印将执行的操作，不改动磁盘或系统服务
+ *   node scripts/install.mjs --no-build     跳过构建 dist/gemini-watch.user.js（已存在时）
+ *   node scripts/install.mjs --uninstall    停止并卸载后台服务（保留用户脚本与状态数据）
  *
  * 支持平台：
  *   - Linux:   systemd --user (~/.config/systemd/user/gemini-watch-relay.service)
@@ -41,11 +43,13 @@ const HELP_TEXT = `gemini-watch 跨平台安装脚本（Linux systemd / macOS la
   node scripts/install.mjs [选项]
 
 选项:
-  --dry-run    仅打印操作计划，不修改文件或系统服务
-  --uninstall  停止并卸载后台服务（保留状态目录与用户数据）
-  --migrate    （Linux）停用并禁用旧 chatgpt-watch-relay.service 后再安装
-  --no-build   若 dist/gemini-watch.user.js 已存在则跳过构建
-  -h, --help   显示本帮助
+  --autostart     （Windows）启用当前用户登录开机自启（Task Scheduler LogonTrigger）
+  --no-autostart  （Windows）不开机自启，仅注册按需后台任务并立即启动（默认）
+  --dry-run       仅打印操作计划，不修改文件或系统服务
+  --uninstall     停止并卸载后台服务（保留状态目录与用户数据）
+  --migrate       （Linux）停用并禁用旧 chatgpt-watch-relay.service 后再安装
+  --no-build      若 dist/gemini-watch.user.js 已存在则跳过构建
+  -h, --help      显示本帮助
 
 环境变量:
   PORT                   Relay 监听端口（默认 8710）
@@ -60,6 +64,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     uninstall: false,
     migrate: false,
     noBuild: false,
+    autostart: null,
     help: false,
   };
   for (const arg of argv) {
@@ -67,6 +72,8 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     else if (arg === "--uninstall") opts.uninstall = true;
     else if (arg === "--migrate") opts.migrate = true;
     else if (arg === "--no-build") opts.noBuild = true;
+    else if (arg === "--autostart") opts.autostart = true;
+    else if (arg === "--no-autostart") opts.autostart = false;
     else if (arg === "-h" || arg === "--help") opts.help = true;
     else {
       throw new Error(`未知参数: ${arg}`);
@@ -418,21 +425,27 @@ export function renderWindowsTaskXml({
   repoRoot,
   userId,
   systemRoot = "C:\\Windows",
+  autostart = false,
 }) {
   const conhost = path.win32.join(systemRoot || "C:\\Windows", "System32", "conhost.exe");
   const args = `--headless "${nodePath}" "${supervisorPath}"`;
+  const triggerLines = autostart
+    ? [
+        "  <Triggers>",
+        "    <LogonTrigger>",
+        "      <Enabled>true</Enabled>",
+        `      <UserId>${escapeXml(userId)}</UserId>`,
+        "    </LogonTrigger>",
+        "  </Triggers>",
+      ]
+    : ["  <Triggers />"];
   return [
     '<?xml version="1.0" encoding="UTF-16"?>',
     '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
     "  <RegistrationInfo>",
     "    <Description>gemini-watch relay (Gemini Web local companion service)</Description>",
     "  </RegistrationInfo>",
-    "  <Triggers>",
-    "    <LogonTrigger>",
-    "      <Enabled>true</Enabled>",
-    `      <UserId>${escapeXml(userId)}</UserId>`,
-    "    </LogonTrigger>",
-    "  </Triggers>",
+    ...triggerLines,
     "  <Principals>",
     '    <Principal id="Author">',
     `      <UserId>${escapeXml(userId)}</UserId>`,
@@ -816,6 +829,7 @@ async function installWindows({ opts, port, execEnabled, execShell, stateDir, ex
   const userId = opts.dryRun
     ? `${process.env.USERDOMAIN || "LOCAL"}\\${process.env.USERNAME || "USER"}`
     : resolveWindowsUserId();
+  const autostart = opts.autostart === true;
   const sysRoot = getEnvValueCaseInsensitive(process.env, "SystemRoot", "win32") || "C:\\Windows";
   const taskXml = renderWindowsTaskXml({
     nodePath: process.execPath,
@@ -823,12 +837,15 @@ async function installWindows({ opts, port, execEnabled, execShell, stateDir, ex
     repoRoot: REPO_ROOT,
     userId,
     systemRoot: sysRoot,
+    autostart,
   });
 
   if (opts.dryRun) {
     console.log(`[dry-run] mkdir -p ${stateDir}`);
     console.log(`[dry-run] write ${supervisorPath}`);
-    console.log(`[dry-run] write UTF-16LE XML ${xmlTmpPath}`);
+    console.log(
+      `[dry-run] write UTF-16LE XML ${xmlTmpPath} (autostart=${autostart ? "enabled" : "disabled"})`,
+    );
   } else {
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(supervisorPath, supervisorCode, "utf8");
@@ -852,14 +869,32 @@ async function installWindows({ opts, port, execEnabled, execShell, stateDir, ex
     if (!health) {
       throw new Error(`relay 未在 10s 内就绪，请查看日志: ${path.join(stateDir, "relay.log")}`);
     }
-    printSuccess(port, health.pid);
+    printSuccess(port, health.pid, { autostart });
   }
 }
 
-function printSuccess(port, pid) {
+function printSuccess(port, pid, { autostart } = {}) {
   console.log(`relay 已启动${pid ? ` (PID ${pid})` : ""}`);
+  if (typeof autostart === "boolean") {
+    console.log(
+      `开机自启:    ${
+        autostart
+          ? "已开启（当前用户登录时自动启动）"
+          : "未开启（默认，重启后需手动运行 pnpm start 或 pnpm run install-service；如需开机自启请加 --autostart）"
+      }`,
+    );
+  }
   console.log(`health:      http://127.0.0.1:${port}/health`);
-  console.log("用户脚本安装/更新（在浏览器打开，Tampermonkey 会拦截安装）:");
+  console.log("Tampermonkey 扩展安装（若浏览器尚未安装）:");
+  console.log("  官网:      https://www.tampermonkey.net/");
+  console.log(
+    "  Chrome:    https://chromewebstore.google.com/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo",
+  );
+  console.log(
+    "  Edge:      https://microsoftedge.microsoft.com/addons/detail/tampermonkey/iikmkjmpaadaobahmlepeloendndfphd",
+  );
+  console.log("  Firefox:   https://addons.mozilla.org/firefox/addon/tampermonkey/");
+  console.log("本机服务用户脚本安装/更新（在浏览器打开，Tampermonkey 会拦截安装）:");
   console.log(`  http://127.0.0.1:${port}/gemini-watch.user.js`);
 }
 
