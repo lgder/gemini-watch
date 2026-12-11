@@ -25,7 +25,12 @@ import {
   buildShellInvocation,
   resolveExecShell,
 } from "../src/relay/core/process.mjs";
-import { createRepoRegistry, deriveArchiveStem } from "../src/relay/core/repo-registry.mjs";
+import {
+  createRepoRegistry,
+  deriveArchiveStem,
+  parseGitConfigCore,
+  resolveGitRepoContext,
+} from "../src/relay/core/repo-registry.mjs";
 import {
   encodeUtf16LeWithBom,
   escapeSystemdValue,
@@ -1929,5 +1934,230 @@ test("GET /health reports hostname, platform, and optional GEMINI_WATCH_LABEL", 
   } finally {
     await relay.stop();
     fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("yadm / detached-worktree git repo supports repo-pack, patch-apply, and allowedRoots enforcement", async () => {
+  assert.deepEqual(
+    parseGitConfigCore(`
+[core]
+	repositoryformatversion = 0
+	bare = false
+	worktree = "/home/alice/my dir" # trailing comment
+[status]
+	showUntrackedFiles = no
+`),
+    { bare: false, worktree: "/home/alice/my dir" },
+  );
+  assert.deepEqual(
+    parseGitConfigCore(`[core]\n\tbare = true\n[core "extra"]\n\tworktree = /ignored\n`),
+    { bare: true, worktree: null },
+  );
+
+  const root = makeTempDir("gw-yadm-");
+  const outside = makeTempDir("gw-yadm-outside-");
+  const fakeHome = path.join(root, "home");
+  const yadmRepo = path.join(fakeHome, ".local", "share", "yadm", "repo.git");
+  const escapeRepo = path.join(root, "escape", "repo.git");
+  fs.mkdirSync(yadmRepo, { recursive: true });
+  fs.mkdirSync(escapeRepo, { recursive: true });
+
+  try {
+    // 1. 初始化真实的 yadm 风格仓库（core.bare = false + core.worktree = fakeHome）
+    await runGitSync(["init", "--bare", yadmRepo], fakeHome);
+    await runGitSync(["--git-dir", yadmRepo, "config", "core.bare", "false"], fakeHome);
+    await runGitSync(["--git-dir", yadmRepo, "config", "core.worktree", fakeHome], fakeHome);
+    await runGitSync(["--git-dir", yadmRepo, "config", "status.showUntrackedFiles", "no"], fakeHome);
+    await runGitSync(["--git-dir", yadmRepo, "config", "user.email", "test@example.com"], fakeHome);
+    await runGitSync(["--git-dir", yadmRepo, "config", "user.name", "Test"], fakeHome);
+
+    fs.writeFileSync(path.join(fakeHome, ".bashrc"), "export PATH=$PATH:/usr/local/bin\nexport FOO=1\n");
+    fs.mkdirSync(path.join(fakeHome, ".config", "demo"), { recursive: true });
+    fs.writeFileSync(path.join(fakeHome, ".config", "demo", "app.conf"), "mode=dev\n");
+    fs.writeFileSync(path.join(fakeHome, "untracked-secret.txt"), "do not pack me\n");
+
+    await runGitSync(
+      ["--git-dir", yadmRepo, "--work-tree", fakeHome, "add", ".bashrc", ".config/demo/app.conf"],
+      fakeHome,
+    );
+    await runGitSync(
+      ["--git-dir", yadmRepo, "--work-tree", fakeHome, "commit", "-m", "init dotfiles"],
+      fakeHome,
+    );
+
+    // 修改已跟踪文件但不提交，验证打包会读取实时 worktree 内容
+    fs.writeFileSync(
+      path.join(fakeHome, ".bashrc"),
+      "export PATH=$PATH:/usr/local/bin\nexport FOO=2\n",
+    );
+
+    const ctx = resolveGitRepoContext(yadmRepo);
+    assert.equal(ctx.kind, "git-worktree");
+    assert.equal(ctx.isGit, true);
+    assert.equal(ctx.isBareGit, false);
+    assert.equal(ctx.isDetachedWorktree, true);
+    assert.equal(ctx.workTree, fs.realpathSync(fakeHome));
+
+    // 也验证相对路径 core.worktree（相对 GIT_DIR）
+    await runGitSync(["--git-dir", yadmRepo, "config", "core.worktree", "../../../.."], fakeHome);
+    const relCtx = resolveGitRepoContext(yadmRepo);
+    assert.equal(relCtx.kind, "git-worktree");
+    assert.equal(relCtx.workTree, fs.realpathSync(fakeHome));
+
+    // 2. packRepoArchive 仅打包已跟踪文件且包含未提交改动，不打包 $HOME 未跟踪文件或 .git 内部文件
+    const packed = await packRepoArchive(yadmRepo);
+    assert.equal(packed.ok, true);
+    assert.equal(packed.mode, "git-worktree");
+    assert.equal(packed.filename, "yadm.zip");
+    assert.equal(packed.files, 2);
+    const zipEntries = listZipEntries(packed.buffer);
+    assert.ok(zipEntries.includes("yadm/.bashrc"));
+    assert.ok(zipEntries.includes("yadm/.config/demo/app.conf"));
+    assert.ok(!zipEntries.some((n) => n.includes("untracked-secret.txt") || n.includes("HEAD")));
+
+    // 3. 构造指向允许根目录之外的逃逸 detached-worktree 仓库
+    await runGitSync(["init", "--bare", escapeRepo], root);
+    await runGitSync(["--git-dir", escapeRepo, "config", "core.bare", "false"], root);
+    await runGitSync(["--git-dir", escapeRepo, "config", "core.worktree", outside], root);
+
+    // 4. 启动 Relay 验证 HTTP 端到端流程（/api/repos, /api/repos/pack, /api/patches/inspect, /api/patches/apply）
+    const relay = await startInProcessRelay({
+      env: {
+        EXEC_CWD: root,
+        EXEC_ALLOWED_ROOTS: root,
+        PACK_ALLOWED_ROOTS: root,
+        PACK_SCAN_ROOTS: path.join(root, "empty-scan"),
+        PATCH_SCAN_DIRS: path.join(root, "downloads"),
+      },
+    });
+
+    try {
+      // 注册 yadm 仓库为自定义路径
+      const addRes = await fetch(`${relay.baseUrl}/api/repos/custom`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
+        body: JSON.stringify({ path: yadmRepo }),
+      });
+      assert.equal(addRes.status, 200);
+      const added = await addRes.json();
+      assert.equal(added.item.is_git, true);
+      assert.equal(added.item.is_bare_git, false);
+      assert.equal(added.item.is_detached_worktree, true);
+
+      // HTTP /api/repos/pack 打包 yadm 仓库成功
+      const packRes = await fetch(`${relay.baseUrl}/api/repos/pack`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
+        body: JSON.stringify({ path: yadmRepo }),
+      });
+      assert.equal(packRes.status, 200);
+      const packMeta = JSON.parse(packRes.headers.get("x-repo-pack-meta"));
+      assert.equal(packMeta.filename, "yadm.zip");
+      assert.equal(packMeta.mode, "git-worktree");
+      assert.equal(packMeta.files, 2);
+
+      // HTTP /api/repos/pack 拦截 worktree 越界仓库
+      const escapePackRes = await fetch(`${relay.baseUrl}/api/repos/pack`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
+        body: JSON.stringify({ path: escapeRepo }),
+      });
+      assert.equal(escapePackRes.status, 403);
+      assert.equal((await escapePackRes.json()).error, "cwd_not_allowed");
+
+      // HTTP /api/patches/inspect 自动匹配 # repo: yadm 并校验通过（且提示 .bashrc 有未提交改动）
+      const yadmPatch = [
+        "# repo: yadm",
+        "diff --git a/.bashrc b/.bashrc",
+        "--- a/.bashrc",
+        "+++ b/.bashrc",
+        "@@ -1,2 +1,2 @@",
+        " export PATH=$PATH:/usr/local/bin",
+        "-export FOO=2",
+        "+export FOO=99",
+        "diff --git a/.config/demo/new.conf b/.config/demo/new.conf",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/.config/demo/new.conf",
+        "@@ -0,0 +1 @@",
+        "+enabled=true",
+        "",
+      ].join("\n");
+
+      const inspectRes = await fetch(`${relay.baseUrl}/api/patches/inspect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
+        body: JSON.stringify({
+          patches: [{ filename: "yadm--update-bashrc.patch", content: yadmPatch }],
+        }),
+      });
+      assert.equal(inspectRes.status, 200);
+      const inspectData = await inspectRes.json();
+      assert.ok(inspectData.repos.some((r) => r.stem === "yadm" && r.is_detached_worktree === true));
+      assert.equal(inspectData.results[0].match_status, "matched");
+      assert.equal(inspectData.results[0].repo.stem, "yadm");
+      assert.equal(inspectData.results[0].check.can_apply, true);
+      assert.ok(
+        inspectData.results[0].check.dirty_touched_files.some((l) => l.includes(".bashrc")),
+      );
+
+      // HTTP /api/patches/apply 真正把补丁应用到 fakeHome（workTree）而非 repo.git 目录内
+      const applyRes = await fetch(`${relay.baseUrl}/api/patches/apply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
+        body: JSON.stringify({
+          patches: [{ filename: "yadm--update-bashrc.patch", content: yadmPatch }],
+        }),
+      });
+      assert.equal(applyRes.status, 200);
+      const applyData = await applyRes.json();
+      assert.equal(applyData.ok, true);
+      assert.equal(applyData.applied_count, 1);
+      assert.equal(
+        fs.readFileSync(path.join(fakeHome, ".bashrc"), "utf8"),
+        "export PATH=$PATH:/usr/local/bin\nexport FOO=99\n",
+      );
+      assert.equal(
+        fs.readFileSync(path.join(fakeHome, ".config", "demo", "new.conf"), "utf8"),
+        "enabled=true\n",
+      );
+      assert.equal(fs.existsSync(path.join(yadmRepo, ".bashrc")), false);
+
+      // 再次应用同一补丁 -> 被历史记录拦截
+      const reapplyRes = await fetch(`${relay.baseUrl}/api/patches/apply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
+        body: JSON.stringify({
+          patches: [{ filename: "yadm--update-bashrc.patch", content: yadmPatch }],
+        }),
+      });
+      assert.equal(reapplyRes.status, 409);
+      const reapplyData = await reapplyRes.json();
+      assert.equal(reapplyData.results[0].error, "already_applied");
+
+      // 手动指定越界 worktree 仓库 -> inspect 拒绝
+      const escapeInspectRes = await fetch(`${relay.baseUrl}/api/patches/inspect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Gemini-Watch-Token": relay.token },
+        body: JSON.stringify({
+          patches: [
+            {
+              filename: "escape.patch",
+              content: yadmPatch,
+              repo_path: escapeRepo,
+            },
+          ],
+        }),
+      });
+      assert.equal(escapeInspectRes.status, 200);
+      const escapeInspectData = await escapeInspectRes.json();
+      assert.equal(escapeInspectData.results[0].check.can_apply, false);
+      assert.equal(escapeInspectData.results[0].check.error, "cwd_not_allowed");
+    } finally {
+      await relay.stop();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   }
 });

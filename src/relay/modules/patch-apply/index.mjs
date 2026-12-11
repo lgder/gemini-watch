@@ -19,7 +19,7 @@ import {
   stripWindowsExtendedPrefix,
 } from "../../core/config.mjs";
 import { resolveExecShell, runGitBuffer, runShellCommand } from "../../core/process.mjs";
-import { deriveArchiveStem } from "../../core/repo-registry.mjs";
+import { deriveArchiveStem, resolveGitRepoContext } from "../../core/repo-registry.mjs";
 import { appendJsonl, parseJSON, unlinkWithRetrySync } from "../../core/storage.mjs";
 
 export const PATCH_DEFAULT_SCAN_DIRS = ["~/Downloads"];
@@ -464,8 +464,27 @@ function cleanPatchFilenameBase(filename) {
   return base;
 }
 
+function resolveRepoGitTarget(repoDir, { platform = process.platform } = {}) {
+  const gitCtx = resolveGitRepoContext(repoDir, { platform });
+  if (gitCtx.isDetachedWorktree && gitCtx.gitDir && gitCtx.workTree) {
+    return {
+      gitCtx,
+      gitArgsPrefix: ["--git-dir", gitCtx.gitDir, "--work-tree", gitCtx.workTree],
+      workTree: gitCtx.workTree,
+      isDetachedWorktree: true,
+    };
+  }
+  return {
+    gitCtx,
+    gitArgsPrefix: ["-C", repoDir],
+    workTree: repoDir,
+    isDetachedWorktree: false,
+  };
+}
+
 function probeCandidateOverlap(candidate, meta) {
   const stem = candidate.stem;
+  const baseDir = candidate.work_tree_resolved || resolveRepoGitTarget(candidate.resolved).workTree;
   const allPaths = meta.files.map((f) => f.path).filter(Boolean);
   const allPrefixedWithStem =
     allPaths.length > 0 &&
@@ -477,14 +496,14 @@ function probeCandidateOverlap(candidate, meta) {
     for (const rel of meta.existingFiles) {
       const targetRel = stripPrefix ? rel.slice(stem.length + 1) : rel;
       if (!targetRel) continue;
-      if (fs.existsSync(path.join(candidate.resolved, targetRel))) {
+      if (fs.existsSync(path.join(baseDir, targetRel))) {
         existingHits += 1;
       }
     }
     for (const rel of meta.addedFiles) {
       const targetRel = stripPrefix ? rel.slice(stem.length + 1) : rel;
       const parentDir = path.posix.dirname(targetRel);
-      if (parentDir === "." || fs.existsSync(path.join(candidate.resolved, parentDir))) {
+      if (parentDir === "." || fs.existsSync(path.join(baseDir, parentDir))) {
         parentHits += 1;
       }
     }
@@ -743,13 +762,27 @@ export function hasMakeAllTarget(repoDir) {
 
 function formatRepoSummary(repo) {
   if (!repo) return null;
+  const target = repo.work_tree_resolved
+    ? { workTree: repo.work_tree_resolved, isDetachedWorktree: true }
+    : resolveRepoGitTarget(repo.resolved);
+  const isDetachedWorktree = Boolean(repo.is_detached_worktree || target.isDetachedWorktree);
+  const workTreeResolved = target.workTree || repo.resolved;
   return {
     name: repo.name,
     stem: repo.stem ?? deriveArchiveStem(repo.resolved),
     path: repo.path,
     resolved: repo.resolved,
+    ...(isDetachedWorktree
+      ? {
+          is_detached_worktree: true,
+          work_tree: repo.work_tree ?? shortenHomePath(workTreeResolved),
+          work_tree_resolved: workTreeResolved,
+        }
+      : {}),
     has_make_all:
-      typeof repo.has_make_all === "boolean" ? repo.has_make_all : hasMakeAllTarget(repo.resolved),
+      typeof repo.has_make_all === "boolean"
+        ? repo.has_make_all
+        : hasMakeAllTarget(workTreeResolved),
   };
 }
 
@@ -1049,9 +1082,11 @@ export async function inspectPatchForRepo({
     };
   }
 
-  const wtCheck = await runGitBuffer(["-C", repoDir, "rev-parse", "--is-inside-work-tree"], {
-    cwd: repoDir,
-  });
+  const target = resolveRepoGitTarget(repoDir);
+  const wtCheck = await runGitBuffer(
+    [...target.gitArgsPrefix, "rev-parse", "--is-inside-work-tree"],
+    { cwd: target.workTree },
+  );
   if (!wtCheck.ok || wtCheck.stdout.toString("utf8").trim() !== "true") {
     return {
       ok: false,
@@ -1073,8 +1108,8 @@ export async function inspectPatchForRepo({
   const lineEndingModes = ["original", altLineEndingMode];
 
   const tryCheck = (level, mode = "original") =>
-    runGitBuffer(["-C", repoDir, "apply", "--check", `-p${level}`, "-"], {
-      cwd: repoDir,
+    runGitBuffer([...target.gitArgsPrefix, "apply", "--check", `-p${level}`, "-"], {
+      cwd: target.workTree,
       input: applyLineEndingMode(content, mode),
     });
 
@@ -1142,8 +1177,8 @@ export async function inspectPatchForRepo({
       const candidateInput = applyLineEndingMode(content, mode);
       for (const revLevel of reverseLevels) {
         const reverseRes = await runGitBuffer(
-          ["-C", repoDir, "apply", "--check", "--reverse", `-p${revLevel}`, "-"],
-          { cwd: repoDir, input: candidateInput },
+          [...target.gitArgsPrefix, "apply", "--check", "--reverse", `-p${revLevel}`, "-"],
+          { cwd: target.workTree, input: candidateInput },
         );
         if (reverseRes.ok) {
           return {
@@ -1181,8 +1216,8 @@ export async function inspectPatchForRepo({
   let dirtyTouchedFiles = [];
   if (touchedPaths.length > 0) {
     const stRes = await runGitBuffer(
-      ["-C", repoDir, "status", "--porcelain", "--", ...touchedPaths],
-      { cwd: repoDir },
+      [...target.gitArgsPrefix, "status", "--porcelain", "--", ...touchedPaths],
+      { cwd: target.workTree },
     );
     if (stRes.ok) {
       dirtyTouchedFiles = stRes.stdout
@@ -1243,10 +1278,14 @@ export async function applyPatchToRepo({
       : check.line_ending_mode === "lf"
         ? String(content ?? "").replace(/\r\n/g, "\n")
         : content;
-  const applyRes = await runGitBuffer(["-C", repoDir, "apply", `-p${check.strip_level}`, "-"], {
-    cwd: repoDir,
-    input: effectiveInput,
-  });
+  const target = resolveRepoGitTarget(repoDir);
+  const applyRes = await runGitBuffer(
+    [...target.gitArgsPrefix, "apply", `-p${check.strip_level}`, "-"],
+    {
+      cwd: target.workTree,
+      input: effectiveInput,
+    },
+  );
   if (!applyRes.ok) {
     return {
       ok: false,
@@ -1849,15 +1888,31 @@ export default {
 
       let check;
       if (match.status === "matched" && match.repo?.resolved) {
-        check = await inspectPatchForRepo({
-          repoDir: match.repo.resolved,
-          content: content ?? "",
-          stripLevel: match.strip_level,
-          meta: match.meta,
-          appliedIndex,
-          appliedLogPath,
-          maxBytes,
-        });
+        const gitTarget = resolveRepoGitTarget(match.repo.resolved, { platform });
+        const wtAllowed = gitTarget.isDetachedWorktree
+          ? ctx.repos.resolvePackPath(gitTarget.workTree)
+          : { ok: true };
+        if (!wtAllowed.ok) {
+          check = {
+            ok: false,
+            status: "invalid_repo",
+            can_apply: false,
+            error: wtAllowed.error,
+            strip_level: match.strip_level,
+            dirty_touched_files: [],
+            detail: `仓库工作区路径不在允许范围内：${wtAllowed.error}`,
+          };
+        } else {
+          check = await inspectPatchForRepo({
+            repoDir: match.repo.resolved,
+            content: content ?? "",
+            stripLevel: match.strip_level,
+            meta: match.meta,
+            appliedIndex,
+            appliedLogPath,
+            maxBytes,
+          });
+        }
       } else {
         check = {
           ok: false,
@@ -2096,7 +2151,12 @@ export default {
             patch_sha256: appliedRecord.patch_sha256.slice(0, 12),
           });
           const refreshedRepo = inspected.repo
-            ? { ...inspected.repo, has_make_all: hasMakeAllTarget(inspected.repo.resolved) }
+            ? {
+                ...inspected.repo,
+                has_make_all: hasMakeAllTarget(
+                  resolveRepoGitTarget(inspected.repo.resolved, { platform }).workTree,
+                ),
+              }
             : inspected.repo;
           results.push({
             ...inspected,
@@ -2207,7 +2267,21 @@ export default {
           });
           return;
         }
-        if (!hasMakeAllTarget(repoCheck.cwd)) {
+        const gitTarget = resolveRepoGitTarget(repoCheck.cwd, { platform });
+        let effectiveCwd = repoCheck.cwd;
+        if (gitTarget.isDetachedWorktree && gitTarget.workTree) {
+          const wtAllowed = ctx.repos.resolvePackPath(gitTarget.workTree);
+          if (!wtAllowed.ok) {
+            ctx.http.sendJSON(res, wtAllowed.error === "cwd_not_allowed" ? 403 : 400, {
+              ok: false,
+              error: wtAllowed.error,
+              detail: `仓库工作区路径无效：${wtAllowed.error}`,
+            });
+            return;
+          }
+          effectiveCwd = wtAllowed.cwd;
+        }
+        if (!hasMakeAllTarget(effectiveCwd)) {
           ctx.http.sendJSON(res, 400, {
             ok: false,
             error: "no_make_all",
@@ -2216,7 +2290,6 @@ export default {
           return;
         }
 
-        const platform = ctx.config.platform ?? process.platform;
         const shellInfo = resolveExecShell({ platform, env });
         if (shellInfo.kind !== "posix" && !findExecutableInPath("make", { env, platform })) {
           ctx.http.sendJSON(res, 400, {
@@ -2237,7 +2310,7 @@ export default {
           : (opts) => runShellCommand({ ...opts, env, platform });
         const result = await runCmd({
           command: "make all",
-          cwd: repoCheck.cwd,
+          cwd: effectiveCwd,
           timeoutMs,
         });
         const passed = Boolean(result.ok && result.exit_code === 0 && !result.timed_out);
@@ -2290,16 +2363,30 @@ export default {
           });
           return;
         }
-        const launched = await openTerminalInDir(repoCheck.cwd, { env, platform: ctx.config.platform ?? process.platform });
+        const gitTarget = resolveRepoGitTarget(repoCheck.cwd, { platform });
+        let effectiveCwd = repoCheck.cwd;
+        if (gitTarget.isDetachedWorktree && gitTarget.workTree) {
+          const wtAllowed = ctx.repos.resolvePackPath(gitTarget.workTree);
+          if (!wtAllowed.ok) {
+            ctx.http.sendJSON(res, wtAllowed.error === "cwd_not_allowed" ? 403 : 400, {
+              ok: false,
+              error: wtAllowed.error,
+              detail: `仓库工作区路径无效：${wtAllowed.error}`,
+            });
+            return;
+          }
+          effectiveCwd = wtAllowed.cwd;
+        }
+        const launched = await openTerminalInDir(effectiveCwd, { env, platform });
         ctx.log("patch_open_terminal", {
-          repo: shortenHomePath(repoCheck.cwd),
+          repo: shortenHomePath(effectiveCwd),
           ok: launched.ok,
           terminal: launched.terminal ?? null,
           error: launched.ok ? null : launched.error,
         });
         ctx.http.sendJSON(res, launched.ok ? 200 : 500, {
           ...launched,
-          repo_path: shortenHomePath(repoCheck.cwd),
+          repo_path: shortenHomePath(effectiveCwd),
         });
       },
       { auth: true },

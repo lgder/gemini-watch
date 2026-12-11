@@ -3,7 +3,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { clampInt, errorCode, shortenHomePath } from "../../core/config.mjs";
 import { runGitBuffer } from "../../core/process.mjs";
-import { deriveArchiveStem } from "../../core/repo-registry.mjs";
+import { deriveArchiveStem, resolveGitRepoContext } from "../../core/repo-registry.mjs";
 
 export const PACK_DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const PACK_DEFAULT_MAX_ARCHIVE_BYTES = 45 * 1024 * 1024;
@@ -223,7 +223,67 @@ export async function packRepoArchive(
   let skippedLarge = 0;
   let mode = "dir";
 
-  // 1. 检测 bare git 仓库（例如 ~/.local/share/yadm/repo.git）
+  const collectWorkTreeFiles = (baseDir, relPaths) => {
+    const seen = new Set();
+    for (const rawRel of relPaths) {
+      const relPosix = rawRel.replace(/\\/g, "/").replace(/^\/+/, "");
+      if (!relPosix || seen.has(relPosix)) continue;
+      if (relPosix === ".git" || relPosix.startsWith(".git/") || relPosix.includes("/.git/")) {
+        continue;
+      }
+      if (relPosix === ".." || relPosix.startsWith("../") || relPosix.includes("/../")) continue;
+      if (DEFAULT_IGNORED_FILE_RE.test(path.posix.basename(relPosix))) continue;
+      seen.add(relPosix);
+
+      const absFile = path.join(baseDir, relPosix);
+      let st;
+      try {
+        st = fs.lstatSync(absFile);
+      } catch {
+        continue;
+      }
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      if (st.size > maxFileBytes) {
+        skippedLarge += 1;
+        continue;
+      }
+      if (entries.length >= maxFiles) break;
+      let data;
+      try {
+        data = fs.readFileSync(absFile);
+      } catch {
+        continue;
+      }
+      rawBytes += data.length;
+      entries.push({
+        name: `${stem}/${relPosix}`,
+        data,
+        mode: st.mode & 0o111 ? 0o100755 : 0o100644,
+      });
+    }
+  };
+
+  // 1. 检测分离工作区 Git 仓库（例如 yadm: ~/.local/share/yadm/repo.git + core.worktree = ~）
+  //    仅打包已跟踪文件（--cached），避免将整个 worktree（如 $HOME）中的未跟踪文件打入压缩包
+  const gitCtx = resolveGitRepoContext(repoDir);
+  if (gitCtx.kind === "git-worktree" && gitCtx.gitDir && gitCtx.workTree) {
+    mode = "git-worktree";
+    const lsRes = await runGitBuffer(
+      ["--git-dir", gitCtx.gitDir, "--work-tree", gitCtx.workTree, "ls-files", "-z", "--cached"],
+      { cwd: gitCtx.workTree, timeoutMs: gitTimeoutMs, maxBytes: maxArchiveBytes * 2 },
+    );
+    if (!lsRes.ok) {
+      return {
+        ok: false,
+        status: 500,
+        error: "git_ls_files_failed",
+        detail: lsRes.stderr || lsRes.error,
+      };
+    }
+    const relPaths = lsRes.stdout.toString("utf8").split("\0").filter(Boolean);
+    collectWorkTreeFiles(gitCtx.workTree, relPaths);
+  } else {
+  // 2. 检测 bare git 仓库（无 core.worktree，从 HEAD 读取）
   const bareCheck = await runGitBuffer(
     ["--git-dir", repoDir, "rev-parse", "--is-bare-repository"],
     { cwd: repoDir, timeoutMs: gitTimeoutMs, maxBytes: maxArchiveBytes * 2 },
@@ -317,44 +377,8 @@ export async function packRepoArchive(
           detail: lsRes.stderr || lsRes.error,
         };
       }
-      const seen = new Set();
       const relPaths = lsRes.stdout.toString("utf8").split("\0").filter(Boolean);
-      for (const rawRel of relPaths) {
-        const relPosix = rawRel.replace(/\\/g, "/").replace(/^\/+/, "");
-        if (!relPosix || seen.has(relPosix)) continue;
-        if (relPosix === ".git" || relPosix.startsWith(".git/") || relPosix.includes("/.git/")) {
-          continue;
-        }
-        if (relPosix === ".." || relPosix.startsWith("../") || relPosix.includes("/../")) continue;
-        if (DEFAULT_IGNORED_FILE_RE.test(path.posix.basename(relPosix))) continue;
-        seen.add(relPosix);
-
-        const absFile = path.join(repoDir, relPosix);
-        let st;
-        try {
-          st = fs.lstatSync(absFile);
-        } catch {
-          continue;
-        }
-        if (!st.isFile() || st.isSymbolicLink()) continue;
-        if (st.size > maxFileBytes) {
-          skippedLarge += 1;
-          continue;
-        }
-        if (entries.length >= maxFiles) break;
-        let data;
-        try {
-          data = fs.readFileSync(absFile);
-        } catch {
-          continue;
-        }
-        rawBytes += data.length;
-        entries.push({
-          name: `${stem}/${relPosix}`,
-          data,
-          mode: st.mode & 0o111 ? 0o100755 : 0o100644,
-        });
-      }
+      collectWorkTreeFiles(repoDir, relPaths);
     } else {
       // 3. 普通目录：尊重根目录 .gitignore + 默认常见忽略规则
       mode = "dir";
@@ -409,6 +433,7 @@ export async function packRepoArchive(
       };
       walk(repoDir, "");
     }
+  }
   }
 
   if (entries.length === 0) {
@@ -548,6 +573,26 @@ export default {
             ...(check.allowed_roots ? { allowed_roots: check.allowed_roots } : {}),
           });
           return;
+        }
+
+        const gitCtx = resolveGitRepoContext(check.cwd, {
+          platform: ctx.config.platform ?? process.platform,
+        });
+        if (gitCtx.isDetachedWorktree && gitCtx.workTree) {
+          const wtAllowed = ctx.repos.resolvePackPath(gitCtx.workTree);
+          if (!wtAllowed.ok) {
+            ctx.log("repo_pack_rejected", {
+              error: wtAllowed.error,
+              path: wtAllowed.cwd ?? gitCtx.workTree,
+            });
+            ctx.http.sendJSON(res, wtAllowed.status, {
+              ok: false,
+              error: wtAllowed.error,
+              path: wtAllowed.cwd ?? gitCtx.workTree,
+              ...(wtAllowed.allowed_roots ? { allowed_roots: wtAllowed.allowed_roots } : {}),
+            });
+            return;
+          }
         }
 
         if (body?.remember === true) {

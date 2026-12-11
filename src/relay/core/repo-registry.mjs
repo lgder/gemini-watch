@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   PACK_DEFAULT_SCAN_ROOTS,
@@ -44,6 +45,151 @@ export function deriveArchiveStem(repoPath) {
     .replace(/[^a-zA-Z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "");
   return stem || "repo";
+}
+
+function unquoteGitConfigValue(raw) {
+  let out = "";
+  let inQuotes = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (!inQuotes && (ch === "#" || ch === ";")) break;
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (ch === "\\" && inQuotes && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next === "n") out += "\n";
+      else if (next === "t") out += "\t";
+      else if (next === "b") out += "\b";
+      else out += next;
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out.trim();
+}
+
+export function parseGitConfigCore(configText) {
+  let inCore = false;
+  let bare = null;
+  let worktree = null;
+  for (const rawLine of String(configText ?? "").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith(";")) continue;
+    if (trimmed.startsWith("[")) {
+      const closeIdx = trimmed.indexOf("]");
+      if (closeIdx > 1) {
+        const header = trimmed.slice(1, closeIdx).trim();
+        inCore = header.toLowerCase() === "core";
+      } else {
+        inCore = false;
+      }
+      continue;
+    }
+    if (!inCore) continue;
+    const eqIdx = rawLine.indexOf("=");
+    if (eqIdx < 0) continue;
+    const key = rawLine.slice(0, eqIdx).trim().toLowerCase();
+    const val = unquoteGitConfigValue(rawLine.slice(eqIdx + 1));
+    if (key === "bare") {
+      const lower = val.toLowerCase();
+      if (lower === "true" || lower === "yes" || lower === "on" || lower === "1") bare = true;
+      else if (lower === "false" || lower === "no" || lower === "off" || lower === "0") bare = false;
+    } else if (key === "worktree") {
+      worktree = val || null;
+    }
+  }
+  return { bare, worktree };
+}
+
+export function resolveGitRepoContext(
+  repoDir,
+  { platform = process.platform, homeDir = os.homedir() } = {},
+) {
+  const resolved = realpathOrResolved(repoDir, { platform });
+  try {
+    if (!fs.statSync(resolved).isDirectory()) {
+      return {
+        kind: "none",
+        isGit: false,
+        isBareGit: false,
+        isDetachedWorktree: false,
+        gitDir: null,
+        workTree: null,
+      };
+    }
+  } catch {
+    return {
+      kind: "none",
+      isGit: false,
+      isBareGit: false,
+      isDetachedWorktree: false,
+      gitDir: null,
+      workTree: null,
+    };
+  }
+
+  if (fs.existsSync(path.join(resolved, ".git"))) {
+    return {
+      kind: "git",
+      isGit: true,
+      isBareGit: false,
+      isDetachedWorktree: false,
+      gitDir: null,
+      workTree: resolved,
+    };
+  }
+
+  const looksLikeGitDir =
+    fs.existsSync(path.join(resolved, "HEAD")) && fs.existsSync(path.join(resolved, "objects"));
+  if (looksLikeGitDir) {
+    let core = { bare: null, worktree: null };
+    try {
+      const cfg = fs.readFileSync(path.join(resolved, "config"), "utf8");
+      core = parseGitConfigCore(cfg);
+    } catch {
+      /* ignore missing/unreadable config */
+    }
+    if (core.worktree && core.bare !== true) {
+      const expandedWorkTree = expandHomePath(core.worktree, resolved, { platform, homeDir });
+      const resolvedWorkTree = realpathOrResolved(expandedWorkTree, { platform });
+      let workTreeExists = false;
+      try {
+        workTreeExists = fs.statSync(resolvedWorkTree).isDirectory();
+      } catch {
+        workTreeExists = false;
+      }
+      if (workTreeExists) {
+        return {
+          kind: "git-worktree",
+          isGit: true,
+          isBareGit: false,
+          isDetachedWorktree: true,
+          gitDir: resolved,
+          workTree: resolvedWorkTree,
+        };
+      }
+    }
+    return {
+      kind: "git-bare",
+      isGit: false,
+      isBareGit: true,
+      isDetachedWorktree: false,
+      gitDir: resolved,
+      workTree: null,
+    };
+  }
+
+  return {
+    kind: "none",
+    isGit: false,
+    isBareGit: false,
+    isDetachedWorktree: false,
+    gitDir: null,
+    workTree: null,
+  };
 }
 
 function parseIsoTimestampMs(value) {
@@ -205,15 +351,19 @@ export function createRepoRegistry({
     let exists = false;
     let isGit = false;
     let isBareGit = false;
+    let isDetachedWorktree = false;
+    let workTreeResolved = null;
     try {
       const st = fs.statSync(resolved);
       exists = st.isDirectory();
       if (exists) {
-        isGit = fs.existsSync(path.join(resolved, ".git"));
-        isBareGit =
-          !isGit &&
-          fs.existsSync(path.join(resolved, "HEAD")) &&
-          fs.existsSync(path.join(resolved, "objects"));
+        const gitCtx = resolveGitRepoContext(resolved, { platform });
+        isGit = gitCtx.isGit;
+        isBareGit = gitCtx.isBareGit;
+        isDetachedWorktree = gitCtx.isDetachedWorktree;
+        if (gitCtx.isDetachedWorktree && gitCtx.workTree) {
+          workTreeResolved = gitCtx.workTree;
+        }
       }
     } catch {
       exists = false;
@@ -230,6 +380,13 @@ export function createRepoRegistry({
       exists,
       is_git: isGit,
       is_bare_git: isBareGit,
+      is_detached_worktree: isDetachedWorktree,
+      ...(workTreeResolved
+        ? {
+            work_tree: shortenHomePath(workTreeResolved, { platform }),
+            work_tree_resolved: workTreeResolved,
+          }
+        : {}),
     };
   }
 

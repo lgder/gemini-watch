@@ -396,6 +396,8 @@ export default {
             const chipChildren = [domEl("span", {}, item.name)];
             if (!item.exists) {
               chipChildren.push(domEl("span", { className: "gw-pack-tag" }, "(不存在)"));
+            } else if (item.is_detached_worktree) {
+              chipChildren.push(domEl("span", { className: "gw-pack-tag" }, "worktree"));
             } else if (item.is_bare_git) {
               chipChildren.push(domEl("span", { className: "gw-pack-tag" }, "bare"));
             }
@@ -417,6 +419,7 @@ export default {
                 ),
               );
             }
+            const workTreeHint = item.work_tree ? ` · 工作区 ${item.work_tree}` : "";
             const recentTimeHint = item.packed_at
               ? ` · 最近使用 ${formatRelativeTime(item.packed_at)}`
               : "";
@@ -427,7 +430,7 @@ export default {
                 "aria-checked": isSelected ? "true" : "false",
                 "data-repo-path": item.path,
                 className: `gw-pack-chip${isSelected ? " gw-selected" : ""}${item.exists ? "" : " gw-missing"}`,
-                title: `${item.path}${recentTimeHint}${item.exists ? "" : "（本地目录不存在）"}`,
+                title: `${item.path}${workTreeHint}${recentTimeHint}${item.exists ? "" : "（本地目录不存在）"}`,
                 onClick: () => {
                   if (!item.exists || packState.packing) return;
                   if (packState.selected.has(item.path)) packState.selected.delete(item.path);
